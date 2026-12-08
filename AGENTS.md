@@ -22,7 +22,7 @@
 2. **凭证解密只走 `lib/credentials-seam.js` 这一道缝。** 任何地方不得重新实现 DPAPI / AES-256-GCM / `auth-v2.dat` 解析。凭证由每次请求实时从本机 App 数据目录取，**插件自身绝不落盘、绝不缓存进 DSH**。
 3. **凭证绝不进浏览器。** `lib/web-status.js` 只接受 loopback（Host 为 127.0.0.1 / localhost / [::1]）且 Origin 非空并同为 loopback（DNS-rebinding 防护）；任何响应发出前必须脱敏 `eyJ...` / `Bearer xxx` / `token=...` 与 JWT。
 4. **绝不编造数字。** 上游返回 null 就保持字段缺失，禁止 `Number(null) → 0` 这类「看起来合理」的兜底污染计费与用量。
-5. **真实付费探针不许自动跑。** `tools/live-check.mjs`（脚本逻辑）以及 `tools/{live-chat-e2e,toolcall-e2e,usage-e2e,t7-e2e-chat,captain-e2e-chat,seam-live-check}.mjs` 会消耗账号真实额度。**只有用户明确要求时才可执行**，普通验证用单测 + 静态检查。（注：`package.json` 的 `probe:live` 现指向不存在的 `tools/live-check.mjs`，实际脚本在 `test/tools/live-check.mjs`——见文末待确认清单。）
+5. **真实付费探针不许自动跑。** `test/tools/live-check.mjs`（脚本逻辑）以及 `tools/{live-chat-e2e,toolcall-e2e,usage-e2e,t7-e2e-chat,captain-e2e-chat,seam-live-check}.mjs` 会消耗账号真实额度。**只有用户明确要求时才可执行**，普通验证用单测 + 静态检查。`package.json` 的 `probe:live` / `probe:live:refresh` 已指向 `test/tools/live-check.mjs`，路径可由 §7 的纯静态断言核验，**断言不等于执行探针**。
 6. **`research/` 下禁止出现 `test-*.mjs` 命名。** 只用 `probe-` / `diag-` / `find-` / `dump-` / `check-` 前缀。原因：`verify-all.mjs` 用**不带参数的** `node --test` 扫全仓库，会把 `research/test-*.mjs` 当单测自动跑，而那些脚本会真调 API 花额度。这条由 `tools/verify-all.mjs` 内的守卫强制。
 7. **零运行时依赖不许扩大。** `package.json` 的 `dependencies` 恒为空，宿主能力全部走 `peerDependencies`。新增 npm 依赖前必须先与用户确认。
 8. **`cordis.patch.yml` 只注册 provider，绝不改 profile 的默认模型。** 也不许改 `tools/install-to-dsh.mjs` 的行为去碰用户的 profile `cordis.patch.yml`（安装器设计上从不写它，只写 package.json 三处登记）。
@@ -132,6 +132,7 @@ npm run test:all                       # 含 test/tools，会跑到 live-check�
 node tools/check-upstream-contract.mjs # 无参数即自动定位本机 SDK 混淆产物，漂移守卫（实测 8/8）
 node --check lib/<改动的文件>.js         # 唯一静态门
 node tools/package-plugin.mjs          # 重新生成 dist/（含 zip）
+node -e "import('node:fs').then(fs=>{const p=JSON.parse(fs.readFileSync('package.json','utf8'));process.exit(p.scripts['probe:live'].includes('test/tools/live-check.mjs')&&p.scripts['probe:live:refresh'].includes('test/tools/live-check.mjs')?0:1)})"  # 探针路径断言（纯静态，不执行探针）
 ```
 
 `verify-all.mjs` 的步骤顺序：全量单测（**不带参数的 `node --test`**）→ client-load-check → host-load-check → apply-check → seam-failure-check → phase-a-acceptance → seam-live-check（真实 API）→ PII 扫描 → 敏感输出扫描 → 编码体检 → 便携包 → DSH 形态探测 → 便携性因素 → 平台假设 → check-upstream-contract。其中 `seam-live-check` 会真调上游，**跑 `verify-all` 前告知用户**。
@@ -139,15 +140,21 @@ node tools/package-plugin.mjs          # 重新生成 dist/（含 zip）
 ### 部署链路（改了 `lib/` 必须走完，否则本机看不到变化）
 
 1. `node tools/package-plugin.mjs` → 刷新 `dist/@xiao-hans/dsh-qwen-connect/` 与 `dist/@xiao-hans/dsh-qwen-connect-<version>.zip`。
-2. **本机 profile 走 pnpm 从 registry 安装，不是目录副本也不是 Junction**（profile 根 `~/.dsh/profiles/desktop/`，`dependencies` 里写的是具体版本号，`pnpm-lock.yaml` 有 `resolution.integrity`）。因此本地源码改动**必须先发布再升级**，`install-to-dsh.mjs` 的 Junction 通路在本机已不适用：
+2. **对外标准基线：profile 走 pnpm 从 registry 安装**（profile 根 `~/.dsh/profiles/desktop/`，`dependencies` 写具体版本号，`pnpm-lock.yaml` 有 `resolution.integrity`；不是目录副本也不是 Junction）。发布与升级：
    ```bash
    npm publish                       # dist/@xiao-hans/dsh-qwen-connect 内，去掉 private 后发布
    cd ~/.dsh/profiles/desktop
    pnpm add "@xiao-hans/dsh-qwen-connect@<version>" --registry=https://registry.npmjs.org
    ```
    注意 `tools/package-plugin.mjs` 会把 dist 的 `package.json` 强制写成 `private: true`（防误发），发布时须用临时副本删掉该字段，**不要改构建脚本，也不要把 `private` 留在 dist 里**。本机 registry 配的是 npmmirror，镜像同步滞后，装新版必须显式 `--registry=https://registry.npmjs.org`。
-3. **完全重启 DSH**（热重载不覆盖插件入口），否则运行中的进程仍用旧代码。
-4. 校验方式：对 `lib/` 关键文件做 sha256 前 12 位对比（source / `node_modules/@xiao-hans/dsh-qwen-connect`），要求全等。
+3. **本机开发形态（D4-A 实测，2026-12-08）**：本机 profile 在 registry 依赖之外还声明了一条直连 override，实际加载的是 override 指向的真实目录：
+   - `package.json`：`dependencies["@xiao-hans/dsh-qwen-connect"] = "0.2.9"`，`pnpm.overrides["@xiao-hans/dsh-qwen-connect"] = "link:./node_modules/@xiao-hans/dsh-qwen-connect"`。
+   - `node_modules/@xiao-hans/dsh-qwen-connect` 是**真实目录**：`lstatSync().isSymbolicLink() === false`，`realpathSync()` 即自身，`node_modules/.pnpm/` 内无该包条目。
+   - 该目录内容与仓库源码逐字节一致：`lib/index.js` / `lib/auth.js` / `lib/models.js` 的 sha256 前 12 位（source = installed）分别为 `e822f3eb63fe` / `cd77049c8d1f` / `bc1df4ae3d56`。
+   - `pnpm-lock.yaml` 未记录这条 link，仍保留 registry 解析：`'@xiao-hans/dsh-qwen-connect@0.2.9'` → `resolution.integrity: sha512-rXeGDdFT/owR5WqdUtvtZbbjkjiq3wEVypZIlHkmM9qv/uUMJ2734hBOPLKQcn0fyKq69lwC1/2RwwqkUjLu5w==`。
+   - 含义：本机改完源码后，要先确认该目录已同步为最新内容（本包只核实了当前一致性，未核实具体同步动作），再走第 4 步。override 属本机私有状态，不进发布物；对外发布仍以上一条 registry 链路为准。`README.md` 与 `安装说明.md` 仍按 Junction 形态描述安装法（历史方法，位于本包写入集之外，未改）。
+4. **完全重启 DSH**（热重载不覆盖插件入口），否则运行中的进程仍用旧代码。
+5. 校验方式：对 `lib/` 关键文件做 sha256 前 12 位对比（source / `node_modules/@xiao-hans/dsh-qwen-connect`），要求全等。
 
 ### 上游版本兼容的实测基准（2026-11-17，2026-11-24 复核仍成立）
 
@@ -162,8 +169,8 @@ node tools/package-plugin.mjs          # 重新生成 dist/（含 zip）
 
 - 模型目录已改为**动态**（`lib/model-catalog.js` 签名 GET `/api/v2/model/list`，`mode:'auth'`，取 `qwork` 场景）。裸调仍 403，必须走签名会话。静态表降为兜底；拉取失败保留上次成功目录并标 `stale`，**不清空**。上游字段两个陷阱：`max_input_tokens`（180000）不是上下文上限，看 `context_config` 默认档；`price_factor` 缺失不能填 0（会渲染成「免费」）。
 - 目录变更 → 选择器刷新已闭合（0.2.9）：`lib/model-catalog.js` 的 `refresh()` 成功写入目录后调用 `deps.onCatalogChanged()`（失败不通知，回调异常被吞并 warn 一次）；`lib/index.js` 把它接到 `notifyCatalogChanged = () => { adapter.invalidate(); ctx.emit('llm/adapters-updated'); }`，两半各自 try/catch，`apply()` 仍不抛（红线 1）。**不要改成只在 `getModels()` 里懒刷新**——宿主不主动重读。
-- 模型偏好（选定默认 + 逐个停用）走**插件自持 `settings.json`**，不走宿主 `settings.update`：后者写 `<profile>/cordis.patch.yml` 且每次写都会 reconcile loader tree、热重挂插件 fiber，对高频点击的开关过重。路径 `<profile>/.dsh-qwen-connect/settings.json`（`lib/settings-store.js`，原子 tmp+rename，`__writes` 计数）。浏览器经 loopback `POST /plugins/dsh-qwen-connect/settings`（`lib/web-status.js` 的 `qwenWorkSettingsHandler`，白名单只认 `disabledModels` + `defaultModel`）。生效判定只在 host 侧算（`lib/models.js` 的 `preferredCatalog()` / `effectiveDefaultKey()`），卡片不做乐观更新，写回后重读状态。
-- 未证实项：「设为默认」是否真的影响**新会话**的默认模型，取决于宿主是否消费 `ModelDescriptor.isDefault`。`@earendil-works/pi-ai` 在本机是死 Junction（npm-cache 已清），无法从源码核实。若宿主不消费，该按钮只影响插件选择器内的排序/徽章，属可接受的降级，但不是「已确认生效」。
+- 模型偏好（首选 + 逐个停用）走**插件自持 `settings.json`**，不走宿主 `settings.update`：后者写 `<profile>/cordis.patch.yml` 且每次写都会 reconcile loader tree、热重挂插件 fiber，对高频点击的开关过重。路径 `<profile>/.dsh-qwen-connect/settings.json`（`lib/settings-store.js`，原子 tmp+rename，`__writes` 计数）。浏览器经 loopback `POST /plugins/dsh-qwen-connect/settings`（`lib/web-status.js` 的 `qwenWorkSettingsHandler`，白名单只认 `disabledModels` + `defaultModel`）。生效判定只在 host 侧算（`lib/models.js` 的 `preferredCatalog()` / `effectiveDefaultKey()`），卡片不做乐观更新，写回后重读状态。
+- **「首选」语义（D2-A，2026-12-08 拍板）**：前端文案统一称「首选」，只承诺**插件内排序**（`preferredCatalog()` 置顶 + 徽章），宿主新会话的默认模型由 DSH 自己管理，UI 必须明示这一点。`ModelDescriptor.isDefault` 在**宿主 peer 源码未见消费（未证实）**，措辞不得升级为更强的否定结论；检索命令与锚点见定稿方案附录 C。`@earendil-works/pi-ai` 在本机是死 Junction（npm-cache 已清），无法从源码复核。
 - `pro` 对高重复输入（`'测'.repeat(500)`）会 >60s 挂起，属上游行为；已用显式 `parameters.max_tokens=32000` + 流空闲超时兜住。复现脚本 `research/probes-2026-09-14/verify-max-tokens.mjs`。
 - `reasoning_effort='low'` 对 flash 无稳定效果（见 `research/buddy2api-probes/probe-flash-thinking.mjs`）。
 - 平台限制：macOS/Linux 不支持（DPAPI + `%APPDATA%`）；跨 Windows 用户必须重新登录；凭证不可拷贝。
@@ -174,7 +181,7 @@ node tools/package-plugin.mjs          # 重新生成 dist/（含 zip）
 - [ ] ① `node --check` 通过。
 - [ ] ② `npm test` 基线通过：win32 **272 用例 / 267 pass / 5 fail**（2026-11-24 复核）。**须拆开报告**，5 个 fail 固定为：4 个 ERR_MODULE_NOT_FOUND（本机缺 `@earendil-works/pi-ai` 等宿主 peer 依赖，命中 `adapter-apikey` / `export-surface` / `stall-guard-stop` / `stall-guard`），1 个 `test/unit/file-credentials.test.mjs` 的 write-back-failure 用例——它用 `fs.chmodSync(dir, 0o555)` 造只读目录，Windows 目录只读属性不阻止在其中建文件，该用例只在 Linux/macOS 成立，属测试的平台假设缺陷，**不要去改 `lib/credentials.js`**。
 - [ ] ③ `node tools/check-upstream-contract.mjs` 无参数运行 **8/8** 通过（body-ctor / body-business / body-tools / runtime-auth-fields / kpe-products / cosy-version / endpoint-path / fetchkeys-absent）。
-- [ ] ④ 已按 §7 部署链路（package → **发布 registry** → profile `pnpm add`）升级并提示重启。
+- [ ] ④ 已按 §7 部署链路升级并提示重启（对外标准 = package → **发布 registry** → profile `pnpm add`；本机开发形态见 §7 的 D4-A 实测注记）。
 - [ ] ⑤ 新学到的持久事实已写进 Basic Memory（`main/dsh-workspace/*`）。
 - [ ] ⑥ `docs/` 与本文件若受影响则同步。
 
@@ -188,5 +195,4 @@ node tools/package-plugin.mjs          # 重新生成 dist/（含 zip）
 
 ## 待确认清单（核实完毕前不声称完成）
 
-- [ ] `package.json` 的 `probe:live` / `probe:live:refresh` 指向 `tools/live-check.mjs`，但实际脚本在 `test/tools/live-check.mjs`，路径不符会直接 ERR_MODULE。需确认是改 package.json 路径还是补 `tools/live-check.mjs` 转发——需 `用户决定`。
-- [ ] §7 已知限制中标注的「动态目录不刷新选择器 / 选定模型不保留」已于 0.2.9 闭合（`invalidate()` + `ctx.emit('llm/adapters-updated')` + 自持 settings.json），剩「`isDefault` 是否影响宿主新会话默认」待宿主侧证实。
+- [ ] `test/tools/live-check.mjs` 头部 usage 注释仍写历史路径 `node tools/live-check.mjs`；实际入口由 `package.json` 的 `probe:live` 决定（已指向真实路径），不影响执行。修注释要动 `test/`，属本包写入集之外，留给后续任务。

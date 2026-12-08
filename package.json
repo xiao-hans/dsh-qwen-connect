@@ -31,8 +31,8 @@
   "scripts": {
     "test": "node --test \"test/unit/*.test.mjs\"",
     "test:all": "node --test \"test/**/*.test.mjs\"",
-    "probe:live": "node tools/live-check.mjs",
-    "probe:live:refresh": "node tools/live-check.mjs --refresh"
+    "probe:live": "node test/tools/live-check.mjs",
+    "probe:live:refresh": "node test/tools/live-check.mjs --refresh"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

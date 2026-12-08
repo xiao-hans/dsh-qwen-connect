@@ -3,6 +3,12 @@
 > 来源：2026-02-21 为 DSH 安装 `dsh-qwen-connect` 时踩坑总结。
 > 当时因在 profile 层重复注册 `llm-qwenwork` 导致 **DSH 启动失败**，修正后成功。
 
+> **现状注记（2026-12-08，D4-A 实测）**：本机 profile（`~/.dsh/profiles/desktop/`）当前同时保留 registry 依赖
+> （`"@xiao-hans/dsh-qwen-connect": "0.2.9"`）与
+> `pnpm.overrides = { "@xiao-hans/dsh-qwen-connect": "link:./node_modules/@xiao-hans/dsh-qwen-connect" }`；
+> 而该 `node_modules` 路径是**真实目录**（非 Junction），内容与仓库源码的 sha256 前 12 位一致。
+> 下文的三步法仍是通用的本地安装法；本机形态与取舍以仓库 `AGENTS.md` §7「部署链路」为准。
+
 ## 背景
 
 为 DSH 安装本地开发、未发布到 npm 的插件时：
