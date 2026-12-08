@@ -1,0 +1,222 @@
+// apply() 生命周期托管：所有监听、刷新器、shim 引用必须在卸载时归零。
+//
+// 由于 host peer 依赖（@earendil-works/pi-ai / @deepseek-ai/dsh-llm）只在
+// 已安装的 dist/node_modules 里，裸源码树可能 import 不到；此时跳过而不是
+// 制造第 6 个基线失败。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { resetCatalog, resetModelPreferences } from '../../lib/models.js';
+
+async function loadIndex(t) {
+  try {
+    return await import('../../lib/index.js');
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND') {
+      t.skip(`host peer dependency unavailable: ${error.message.split('\n')[0]}`);
+      return null;
+    }
+    throw error;
+  }
+}
+
+function createFakeCtx() {
+  const handlers = new Map();
+  const effects = [];
+  const routes = [];
+  const adapters = [];
+  const directories = [];
+  const emitted = [];
+  const logger = {
+    info() {},
+    warn() {},
+    error() {},
+    debug() {},
+  };
+
+  const webCtx = {
+    logger,
+    effect(fn) {
+      const dispose = fn();
+      effects.push(dispose);
+      return () => {
+        const index = effects.indexOf(dispose);
+        if (index >= 0) effects.splice(index, 1);
+        return dispose?.();
+      };
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {
+          const index = routes.indexOf(route);
+          if (index >= 0) routes.splice(index, 1);
+        };
+      },
+    },
+  };
+
+  const ctx = {
+    logger,
+    get() {
+      return undefined;
+    },
+    on(event, handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => {
+        const current = handlers.get(event) ?? [];
+        const index = current.indexOf(handler);
+        if (index >= 0) current.splice(index, 1);
+      };
+    },
+    effect(fn) {
+      const dispose = fn();
+      effects.push(dispose);
+      return () => {
+        const index = effects.indexOf(dispose);
+        if (index >= 0) effects.splice(index, 1);
+        return dispose?.();
+      };
+    },
+    inject(names, callback) {
+      if (names.includes('webServer')) callback(webCtx);
+    },
+    emit(event, payload) {
+      emitted.push({ event, payload });
+    },
+    llm: {
+      registerAdapter(ids, adapter) {
+        const existing = adapters.findIndex((item) => item.ids.some((id) => ids.includes(id)));
+        if (existing >= 0) adapters.splice(existing, 1);
+        adapters.push({ ids, adapter });
+        return () => {
+          const index = adapters.findIndex((item) => item.adapter === adapter);
+          if (index >= 0) adapters.splice(index, 1);
+        };
+      },
+      registerConfigurableProviders(entries) {
+        for (const entry of entries) {
+          const existing = directories.findIndex((item) => item.provider === entry.provider);
+          if (existing >= 0) directories.splice(existing, 1);
+        }
+        directories.push(...entries);
+        return () => {
+          for (const entry of entries) {
+            const index = directories.indexOf(entry);
+            if (index >= 0) directories.splice(index, 1);
+          }
+        };
+      },
+    },
+  };
+
+  const unload = async () => {
+    const pending = effects.splice(0).reverse();
+    for (const dispose of pending) {
+      if (typeof dispose === 'function') await dispose();
+    }
+  };
+
+  const handlerCount = (event) => (handlers.get(event) ?? []).length;
+
+  return {
+    ctx,
+    webCtx,
+    handlers,
+    routes,
+    adapters,
+    directories,
+    emitted,
+    unload,
+    handlerCount,
+  };
+}
+
+test('apply 生命周期：两次装配 + 卸载后监听归零、shim 只 close 一次', async (t) => {
+  const mod = await loadIndex(t);
+  if (mod === null) return;
+
+  resetCatalog();
+  resetModelPreferences();
+  let closeCalls = 0;
+  mod.__setChatShimFactoryForTest(async () => ({
+    baseUrl: 'http://127.0.0.1:9',
+    port: 9,
+    sharedSecret: 'test-secret',
+    close: async () => {
+      closeCalls += 1;
+    },
+  }));
+
+  const harness = createFakeCtx();
+  try {
+    mod.apply(harness.ctx, { __test: { disableCatalogWarmup: true } });
+    const first = mod.__getApplyState(harness.ctx);
+    assert.ok(first, 'apply 后应能读到 per-ctx state');
+    mod.apply(harness.ctx, { __test: { disableCatalogWarmup: true } });
+    const second = mod.__getApplyState(harness.ctx);
+    assert.notEqual(first, second, '第二次 apply 必须创建新的 state');
+
+    assert.equal(harness.handlerCount('session/event'), 2);
+    assert.equal(harness.handlerCount('agent/turn-stopping'), 2);
+    assert.equal(harness.adapters.length, 1, 'adapter 注册幂等：同一 provider 只留一份');
+    assert.equal(harness.directories.length, 1);
+    assert.ok(harness.routes.some((route) => route.path.endsWith('/status')));
+    assert.equal(mod.__lifecycleStats().shimUsers, 2);
+
+    for (const state of [first, second]) {
+      assert.equal(typeof state.deps.snapshotMetrics, 'function');
+      assert.equal(typeof state.deps.snapshotDiagnostics, 'function');
+      assert.equal(typeof state.deps.invalidateStatus, 'function');
+      assert.equal(typeof state.deps.statusCache.get, 'function');
+      assert.equal(typeof state.deps.catalog().nextRefreshInMs, 'number');
+      assert.equal(state.deps.invalidateStatus('test').generation, 1);
+    }
+
+    await harness.unload();
+
+    assert.equal(harness.handlerCount('session/event'), 0, 'stall-guard 监听必须完全解除');
+    assert.equal(harness.handlerCount('agent/turn-stopping'), 0);
+    assert.equal(harness.routes.length, 0);
+    assert.equal(harness.adapters.length, 0);
+    assert.equal(harness.directories.length, 0);
+    assert.equal(closeCalls, 1, 'shim 共享单例只能 close 一次');
+    assert.equal(mod.__lifecycleStats().shimUsers, 0);
+    assert.equal(mod.__lifecycleStats().catalogChangeListeners, 0);
+    for (const state of [first, second]) {
+      assert.equal(state.catalogRefresher.disposed, true);
+      assert.equal(state.catalogRefresher.inFlight, null);
+    }
+  } finally {
+    mod.__setChatShimFactoryForTest(null);
+    resetCatalog();
+    resetModelPreferences();
+  }
+});
+
+test('apply 永不抛：provider 注册失败也降级为日志 + 清理', async (t) => {
+  const mod = await loadIndex(t);
+  if (mod === null) return;
+
+  const harness = createFakeCtx();
+  harness.ctx.llm.registerAdapter = () => {
+    throw new Error('host registry exploded');
+  };
+  mod.__setChatShimFactoryForTest(async () => ({
+    baseUrl: 'http://127.0.0.1:9',
+    port: 9,
+    sharedSecret: 'test-secret',
+    close: async () => {},
+  }));
+
+  try {
+    assert.doesNotThrow(() => mod.apply(harness.ctx, { __test: { disableCatalogWarmup: true } }));
+    await harness.unload();
+    assert.equal(harness.handlerCount('session/event'), 0);
+    assert.equal(mod.__lifecycleStats().shimUsers, 0);
+  } finally {
+    mod.__setChatShimFactoryForTest(null);
+  }
+});
