@@ -10,33 +10,51 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(HERE, '..');
 const require = createRequire(import.meta.url);
 
-// 定位 react 与 react-dom：优先本包，其次 DSH 的 profile node_modules，
-// 再次本机 npm 缓存里带 react 的依赖树（无 DSH 环境的开发机兜底）。
-// 可用 DSH_REACT_MODULES=<node_modules 目录> 显式指定。
-function loadDep(name) {
+// 定位 react 与 react-dom：优先 DSH_REACT_MODULES，其次 DSH 的 profile
+// node_modules，再次本机 npm 缓存里带 react 的依赖树（无 DSH 环境的开发机兜底）。
+//
+// 关键：react / react/jsx-runtime / react-dom/server 必须来自**同一个 root**。
+// 混用两份 React 会触发 `Invalid hook call`（主仓常见：有 react 但没有
+// react-dom），所以先找能同时解析三件套的 root，再统一从该 root 取。
+const REACT_BUNDLE = ['react', 'react/jsx-runtime', 'react-dom/server'];
+let depRootCache;
+function dependencyRoots() {
   const roots = [];
-  if (process.env.DSH_REACT_MODULES) roots.push(process.env.DSH_REACT_MODULES);
+  if (process.env.DSH_REACT_MODULES) roots.push(path.resolve(process.env.DSH_REACT_MODULES));
   const roaming = process.env.APPDATA ?? path.join(process.env.USERPROFILE ?? '', 'AppData', 'Roaming');
   roots.push(path.join(roaming, 'dsh-desktop', 'harness', 'profiles', 'node_modules'));
   roots.push(
     path.join(process.env.USERPROFILE ?? '', '.dsh', 'profiles', 'node_modules'),
     path.join(process.env.LOCALAPPDATA ?? '', 'npm-cache', '_npx', '1e7f6d9597241db0', 'node_modules'),
   );
-  let lastError;
-  try {
-    return require(name);
-  } catch (error) {
-    lastError = error;
-  }
-  for (const root of roots) {
+  return roots;
+}
+function resolveFromRoot(root, name) {
+  return createRequire(path.join(root, 'noop.js'))(name);
+}
+function findDepRoot() {
+  if (depRootCache !== undefined) return depRootCache;
+  for (const root of dependencyRoots()) {
     try {
-      const req2 = createRequire(path.join(root, 'noop.js'));
-      return req2(name);
-    } catch (error) {
-      lastError = error;
+      for (const name of REACT_BUNDLE) resolveFromRoot(root, name);
+      depRootCache = root;
+      return root;
+    } catch {
+      // 这个 root 缺件，换下一个；绝不在 root 之间拼凑三件套。
     }
   }
-  throw lastError;
+  // 最后才看 Node 自身的解析结果；同样要求三件套全齐。
+  try {
+    for (const name of REACT_BUNDLE) require(name);
+    depRootCache = null;
+    return null;
+  } catch (error) {
+    throw new Error(`无法在同一依赖根下解析 ${REACT_BUNDLE.join(' / ')}：${error.message}`);
+  }
+}
+function loadDep(name) {
+  const root = findDepRoot();
+  return root === null ? require(name) : resolveFromRoot(root, name);
 }
 
 let react, jsxRuntime, server;
@@ -48,6 +66,7 @@ try {
   console.error('无法加载 react/react-dom，请在有 DSH 依赖的环境运行：', e.message);
   process.exit(2);
 }
+console.log(`✅ React 依赖同源 | ${findDepRoot() ?? 'Node 默认解析'}`);
 
 // ---- 捕获 client.js 注册的模块 ----
 let registered = null;
@@ -128,6 +147,32 @@ ctx.locale.register = (ns, dict) => {
   return origRegister(ns, dict);
 };
 
+/** 用另一套 require 重新执行 factory + apply，返回注册的席位（覆盖宿主图标分支）。 */
+function applyWithRequire(req) {
+  const slots = [];
+  const localCtx = {
+    ...ctx,
+    locale: {
+      ...ctx.locale,
+      register: (ns, dict) => {
+        lastDict = dict;
+        return () => {};
+      },
+    },
+    slots: {
+      inject: (_slot, fn) => {
+        fn();
+      },
+      register: (meta, Component) => {
+        slots.push({ meta, Component });
+        return () => {};
+      },
+    },
+  };
+  registered.factory(req).apply(localCtx);
+  return slots;
+}
+
 try {
   mod.apply(ctx);
 } catch (e) {
@@ -165,10 +210,10 @@ const inject = meta.inject();
 let failures = 0;
 
 /** 渲染一个状态，返回 HTML；并断言必须出现的关键词。 */
-function renderCase(label, state, mustContain = [], mustNotContain = []) {
+function renderCase(label, state, mustContain = [], mustNotContain = [], extraProps = {}) {
   try {
     const html = server.renderToStaticMarkup(
-      react.createElement(Component, { t, initialState: state, initialOpen: true }),
+      react.createElement(Component, { t, initialState: state, initialOpen: true, ...extraProps }),
     );
     const missing = mustContain.filter((needle) => !html.includes(needle));
     const leaked = mustNotContain.filter((needle) => html.includes(needle));
@@ -179,6 +224,8 @@ function renderCase(label, state, mustContain = [], mustNotContain = []) {
     }
     if (leaked.length > 0) {
       console.log(`  ❌ ${label}: 不应出现 ${JSON.stringify(leaked)}`);
+      const at = html.indexOf(leaked[0]);
+      console.log(`     命中位置 ${at}: ${JSON.stringify(html.slice(Math.max(0, at - 80), at + 80))}`);
       failures++;
       return html;
     }
@@ -213,7 +260,7 @@ const htmlFull = renderCase(
   },
   // 卡片**只**展示：账号 + 积分 + 上游速度 + 模型。会话数/存储空间/月度流量
   // 等套餐权益上限已按用户要求移除——断言它们"不应出现"。
-  ['测试用户', '积分', '2,092.4', '上游速度', '首 token 延迟', '706', '输出速率', '127.3', '高级', '默认', '推荐', '刷新'],
+  ['测试用户', '积分', '2,092.4', '上游速度', '首 token 延迟', '706', '输出速率', '127.3', '高级', '首选', '推荐', '重新检测'],
   ['登录标识', '会话数', '存储空间', '页面额度', '月度请求', '月度流量', '套餐'],
 );
 
@@ -541,6 +588,221 @@ renderCase(
   ['NaN', 'undefined'],
 );
 
+// ---------------------------------------------------------------------------
+// T5：健康驾驶舱 / 首选 / 搜索过滤 / 诊断
+// 覆盖 §4.11 用例 2/3/4/6/8/9/13/15/17/18。
+// ---------------------------------------------------------------------------
+console.log('\n--- T5：健康驾驶舱与模型管理 ---');
+
+function t5Check(label, ok, detail) {
+  if (ok === true) {
+    console.log(`  ✅ ${label}`);
+  } else {
+    console.log(`  ❌ ${label}${detail ? `：${detail}` : ''}`);
+    failures++;
+  }
+}
+
+const v2Base = {
+  schema: 2,
+  status: 'signed-in',
+  nickname: '林子',
+  account: 'linzi001',
+  remaining: 100,
+  health: {
+    auth: { state: 'ok', source: 'auth-v2', remainingMs: 28 * 86400000 },
+    dpapi: { state: 'ok', mode: 'koffi', lastDecryptMs: 12 },
+    gateway: { state: 'ok', host: 'api.example.internal', latencyMs: 42, lastCheckedAt: 1733558400000 },
+    chat: {
+      window: 128,
+      count: 32,
+      ok: 31,
+      err: 1,
+      successRate: 0.96875,
+      ttft: { p50: 1180, p90: 2400, count: 32 },
+    },
+    catalog: {
+      source: 'upstream',
+      stale: false,
+      fetchedAt: 1733558400000,
+      count: 2,
+      nextRefreshInMs: 420000,
+    },
+  },
+  models: [
+    { id: 'pro', name: '高级', rate: 1, isDefault: true },
+    { id: 'flash', name: '标准', rate: 0.1, enabled: false },
+  ],
+  runtime: { pluginVersion: '0.2.9', platform: 'win32', node: 'v22.19.0', install: 'link' },
+  diagnostics: { events: [], dropped: 0 },
+};
+
+// 用例 2：auth.state=missing → 未登录 + 引导，且绝不出现凭证片段。
+renderCase(
+  '用例 2：auth.missing → 未登录与引导',
+  {
+    ...v2Base,
+    status: 'signed-out',
+    health: {
+      ...v2Base.health,
+      auth: { state: 'missing', remainingMs: null },
+      gateway: { state: 'unknown' },
+    },
+  },
+  ['未登录', '请打开千问办公 App', '完成登录'],
+  ['eyJ', 'Bearer'],
+);
+
+// 用例 3：PowerShell 取密钥 → 显式提示冷路径慢。
+renderCase(
+  '用例 3：dpapi.mode=powershell → 首次请求较慢',
+  {
+    ...v2Base,
+    health: {
+      ...v2Base.health,
+      dpapi: { state: 'ok', mode: 'powershell', lastDecryptMs: 900 },
+    },
+  },
+  ['DPAPI PowerShell', '首次请求较慢'],
+);
+
+// 用例 4：只有 2 个样本、p50=null → 「样本不足（2/3）」，绝不补 0ms。
+renderCase(
+  '用例 4：ttft.count=2、p50=null → 样本不足（2/3）',
+  {
+    ...v2Base,
+    health: {
+      ...v2Base.health,
+      chat: {
+        ...v2Base.health.chat,
+        count: 2,
+        successRate: 1,
+        ttft: { p50: null, p90: null, count: 2 },
+      },
+    },
+  },
+  ['样本不足（2/3）'],
+  ['>0 ms<', '0 毫秒'],
+);
+
+// 用例 6：目录 stale → 上次成功时间 + 下次检查倒计时。
+renderCase(
+  '用例 6：catalog.stale → 上次成功 + 下次检查',
+  {
+    ...v2Base,
+    health: {
+      ...v2Base.health,
+      catalog: { ...v2Base.health.catalog, stale: true },
+    },
+  },
+  ['上次成功', '下次检查', '约 7 分钟后'],
+);
+
+// 用例 8：过滤态按钮的 aria-pressed=true 落在「已停用」。
+const filterHtml = renderCase(
+  '用例 8：过滤态 aria-pressed 落在已停用',
+  v2Base,
+  ['aria-pressed="true"'],
+  [],
+  { initialModelFilter: 'disabled' },
+);
+const pressed = /<button[^>]*aria-pressed="true"[^>]*>([\s\S]*?)<\/button>/.exec(filterHtml);
+t5Check('用例 8：aria-pressed=true 的按钮是「已停用」', pressed !== null && pressed[1].includes('已停用'));
+
+// 用例 9：首选竖条 + 诚实说明；不得再出现「默认」徽章。
+const preferredHtml = renderCase(
+  '用例 9：首选竖条与诚实说明',
+  v2Base,
+  [
+    'data-preferred="true"',
+    'data-badge="preferred"',
+    'border-left:3px solid',
+    '首选仅影响插件内排序',
+    '宿主新会话默认模型由 DSH 管理',
+  ],
+  ['>默认<'],
+);
+
+// 用例 13：部署形态徽章。
+renderCase(
+  '用例 13：runtime.install=link → 开发链接',
+  v2Base,
+  ['data-install="link"', '开发链接'],
+);
+
+// M6：rate 缺失时不渲染倍率徽章，更不允许补 x1.00。
+renderCase(
+  'M6：rate 缺失不渲染倍率徽章',
+  { ...v2Base, models: [{ id: 'flash', name: '标准' }] },
+  ['标准'],
+  ['x1.00', 'data-rate-badge'],
+);
+
+// 用例 15：所有按钮都有 type="button" 与可访问名称。
+const buttonTags = [...preferredHtml.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)];
+const badButtons = buttonTags.filter((match) => {
+  const attrs = match[1];
+  const text = match[2].replace(/<[^>]*>/g, '').trim();
+  const aria = /aria-label="([^"]+)"/.exec(attrs);
+  const hasName = text !== '' || (aria !== null && aria[1] !== '');
+  return !/type="button"/.test(attrs) || !hasName;
+});
+t5Check(
+  '用例 15：所有按钮 type="button" 且有可访问名称',
+  buttonTags.length > 0 && badButtons.length === 0,
+  `${badButtons.length}/${buttonTags.length} 不合规`,
+);
+
+// 用例 17：每个实际图标在宿主分支都带 data-host-icon；沙箱分支有本地 SVG。
+const ICON_NAMES = ['link', 'shield', 'key', 'globe', 'pulse'];
+const iconGlyphName = (name) => `Icon${name.charAt(0).toUpperCase()}${name.slice(1)}OutlineMedium`;
+const hostIcons = {};
+for (const name of ICON_NAMES) {
+  hostIcons[iconGlyphName(name)] = (props) =>
+    react.createElement('svg', {
+      width: props.size ?? 16,
+      height: props.size ?? 16,
+      'data-host-icon': name,
+    });
+}
+try {
+  const hostSlots = applyWithRequire((id) =>
+    id === '@deepseek-ai/dsh-client-ui-primitives' ? hostIcons : fakeRequire(id),
+  );
+  const hostCard = hostSlots.find((s) => s.meta.name === 'settings.plugin.item');
+  const hostCardHtml = server.renderToStaticMarkup(
+    react.createElement(hostCard.Component, { t, initialState: v2Base, initialOpen: true }),
+  );
+  const missingHostIcons = ['shield', 'key', 'globe', 'pulse'].filter(
+    (name) => !hostCardHtml.includes(`data-host-icon="${name}"`),
+  );
+  const hostNav = hostSlots.find((s) => s.meta.name === 'settings.section.icon');
+  const hostNavHtml = server.renderToStaticMarkup(react.createElement(hostNav.Component, { size: 16 }));
+  t5Check(
+    '用例 17：宿主分支每个图标都有 data-host-icon',
+    missingHostIcons.length === 0 && hostNavHtml.includes('data-host-icon="link"'),
+    `缺少 ${JSON.stringify(missingHostIcons)}`,
+  );
+} catch (error) {
+  t5Check('用例 17：宿主分支每个图标都有 data-host-icon', false, error.message);
+}
+
+// 沙箱分支：没有 primitives 时卡片内图标必须是本地 16×16 描边 SVG。
+t5Check(
+  '用例 17：沙箱分支渲染本地 SVG',
+  preferredHtml.includes('<svg') &&
+    preferredHtml.includes('viewBox="0 0 16 16"') &&
+    preferredHtml.includes('currentColor'),
+);
+
+// 用例 18：settings.plugin.item 摘要行与卡片标题区同源。
+const summaryAttr = /data-summary="([^"]*)"/.exec(preferredHtml);
+t5Check(
+  '用例 18：summaryOf 与卡片标题区一致',
+  summaryAttr !== null && summaryAttr[1] === mod.__test.summaryOf(v2Base, t),
+  summaryAttr === null ? '未找到 data-summary' : summaryAttr[1],
+);
+
 // 模型开关：host 给 enabled=false 时必须显示为停用（删除线 + 启用按钮），
 // 且停用项不得带「默认」徽章（默认必须落在启用项上，否则选择器会指着一个不可用模型）。
 sectionCase(
@@ -552,7 +814,7 @@ sectionCase(
       { id: 'flash', name: '标准', rate: 0.1, enabled: false },
     ],
   },
-  ['line-through', '启用', '设为默认'],
+  ['line-through', '启用', '设为首选'],
   // 断言的是「默认」**徽章节点**，不是按钮文案「设为默认」——后者天然含这两个字。
   ['>默认<'],
 );
@@ -560,7 +822,7 @@ sectionCase(
 sectionCase(
   '模型无 enabled 字段：按启用渲染',
   { ...sectionState, models: [{ id: 'pro', name: '高级', rate: 1, isDefault: true }] },
-  ['设为默认', '停用'],
+  ['设为首选', '停用'],
   ['line-through'],
 );
 
