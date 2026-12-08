@@ -477,6 +477,70 @@ sectionCase(
   ['上游实时目录', '内置兜底目录'],
 );
 
+// ---------------------------------------------------------------------------
+// 契约 v2 与回滚开关（§3.5 / 用例 1、5）
+//
+// 新前端要同时吃两种后端：有 `health` 的 v2 文档，以及没有 `health` 的老文档。
+// 老文档必须只渲染旧区块，且任何字段缺失都不能漏出 undefined / NaN。
+// ---------------------------------------------------------------------------
+
+console.log('\n--- 契约 v2 与回滚开关 ---');
+
+const legacyHtml = renderCase(
+  '用例 1：老后端（无 health）只渲染旧区块',
+  {
+    status: 'signed-in',
+    nickname: '旧后端',
+    remaining: 100,
+    entitlements: [{ key: 'credits', label: '积分', remain: 100, unit: 'credits' }],
+    models: [{ id: 'pro', name: '高级', rate: 1 }],
+  },
+  ['旧后端', '积分', '可选模型', '高级'],
+  ['会话表现', '暂无请求记录', 'undefined', 'NaN', 'null'],
+);
+if (legacyHtml.length > 0) {
+  console.log('  ✅ 用例 1：老后端视图无 v2 分区');
+}
+
+renderCase(
+  '用例 5：successRate=null 说「暂无请求记录」',
+  {
+    schema: 2,
+    status: 'signed-in',
+    nickname: 'T',
+    health: {
+      auth: {},
+      dpapi: {},
+      gateway: {},
+      chat: { successRate: null, count: 0, window: 20 },
+      catalog: {},
+    },
+    models: [],
+  },
+  ['会话表现', '暂无请求记录'],
+  // 没有样本时写 0% 等于编造数据（红线 4）：连「成功率」这一行都不该出现
+  ['成功率', 'NaN', 'undefined'],
+);
+
+renderCase(
+  '契约 v2：successRate=0.9 → 90%',
+  {
+    schema: 2,
+    status: 'signed-in',
+    nickname: 'T',
+    health: {
+      auth: {},
+      dpapi: {},
+      gateway: {},
+      chat: { successRate: 0.9, count: 9, window: 10 },
+      catalog: {},
+    },
+    models: [],
+  },
+  ['成功率', '90%', '最近 10 次中的 9 次'],
+  ['NaN', 'undefined'],
+);
+
 // 模型开关：host 给 enabled=false 时必须显示为停用（删除线 + 启用按钮），
 // 且停用项不得带「默认」徽章（默认必须落在启用项上，否则选择器会指着一个不可用模型）。
 sectionCase(
@@ -562,8 +626,300 @@ try {
   failures++;
 }
 
-if (failures > 0) {
-  console.error(`\n❌ ${failures} 项检查失败`);
+// ---------------------------------------------------------------------------
+// 分层之二：纯逻辑断言（M10）
+//
+// SSR 不执行 useEffect，交互与调度逻辑在渲染脚本里断言只会假绿。这里直接
+// 调用 client.js 的 __test 出口，用注入的假定时器 / 假时钟验证真实逻辑。
+// ---------------------------------------------------------------------------
+
+console.log('\n--- 纯逻辑 __test（调度 / 过滤 / 脱敏 / 偏好） ---');
+
+let pureFailures = 0;
+
+function check(label, condition, detail) {
+  if (condition === true) {
+    console.log(`  ✅ ${label}`);
+    return;
+  }
+  console.log(`  ❌ ${label}${detail === undefined ? '' : ` — ${detail}`}`);
+  pureFailures++;
+}
+
+function expectEqual(label, actual, expected) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  check(label, ok, `期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
+}
+
+const T = mod.__test;
+
+expectEqual('__test 出口齐全', Object.keys(T ?? {}).sort(), [
+  'COMPOSER_CSS',
+  'STATUS_DELAY_MS',
+  'buildPreferencePayload',
+  'createStatusStore',
+  'filterModels',
+  'formatAgeSeconds',
+  'hasContractV2',
+  'icon',
+  'nextDelayMs',
+  'normalizeSaveResult',
+  'redact',
+  'stateOf',
+  'summaryOf',
+]);
+
+// ---- 用例 16：nextDelayMs 六分支 + 0.9–1.1 抖动 ----
+const fixed = (value) => () => value;
+expectEqual('用例 16：首次 30s', T.nextDelayMs({ first: true }, fixed(0.5)), 30000);
+expectEqual('用例 16：正常 60s', T.nextDelayMs({}, fixed(0.5)), 60000);
+expectEqual('用例 16：失败 1 次 15s', T.nextDelayMs({ failures: 1 }, fixed(0.5)), 15000);
+expectEqual('用例 16：失败 ≥2 次 120s', T.nextDelayMs({ failures: 2 }, fixed(0.5)), 120000);
+expectEqual('用例 16：页面隐藏 300s', T.nextDelayMs({ hidden: true }, fixed(0.5)), 300000);
+expectEqual('用例 16：强制刷新 3s', T.nextDelayMs({ forced: true }, fixed(0.5)), 3000);
+expectEqual(
+  '用例 16：优先级 强制 > 隐藏 > 失败',
+  T.nextDelayMs({ forced: true, hidden: true, failures: 3 }, fixed(0.5)),
+  3000,
+);
+
+let jitterOk = true;
+let jitterDetail = '';
+for (const [input, base] of [
+  [{}, 60000],
+  [{ first: true }, 30000],
+  [{ failures: 1 }, 15000],
+  [{ failures: 5 }, 120000],
+  [{ hidden: true }, 300000],
+  [{ forced: true }, 3000],
+]) {
+  const low = T.nextDelayMs(input, fixed(0));
+  const high = T.nextDelayMs(input, fixed(1));
+  if (low !== Math.round(base * 0.9) || high !== Math.round(base * 1.1)) {
+    jitterOk = false;
+    jitterDetail = `base=${base} low=${low} high=${high}`;
+  }
+}
+check('用例 16：抖动范围恰为 [0.9, 1.1]', jitterOk, jitterDetail);
+expectEqual('nextDelayMs：非法 random 落回中值', T.nextDelayMs({}, () => Number.NaN), 60000);
+
+// ---- filterModels：搜索 + 分段 ----
+const catalog = [
+  { id: 'pro', name: '高级', description: '深度推理', enabled: true, isRecommended: false },
+  { id: 'flash', name: '标准', description: '日常对话', enabled: true, isRecommended: true },
+  { id: 'qwen4-max', name: 'Qwen4-Max', promotionLabel: '限时2折', enabled: false },
+];
+expectEqual(
+  'filterModels：q 大小写不敏感且匹配 id',
+  T.filterModels(catalog, { q: 'QWEN4' }).map((m) => m.id),
+  ['qwen4-max'],
+);
+expectEqual(
+  'filterModels：匹配描述与促销词',
+  T.filterModels(catalog, { q: '限时' }).map((m) => m.id),
+  ['qwen4-max'],
+);
+expectEqual(
+  'filterModels：enabled 段',
+  T.filterModels(catalog, { filter: 'enabled' }).map((m) => m.id),
+  ['pro', 'flash'],
+);
+expectEqual(
+  'filterModels：disabled 段',
+  T.filterModels(catalog, { filter: 'disabled' }).map((m) => m.id),
+  ['qwen4-max'],
+);
+expectEqual(
+  'filterModels：recommended 段',
+  T.filterModels(catalog, { filter: 'recommended' }).map((m) => m.id),
+  ['flash'],
+);
+expectEqual('filterModels：非数组输入不抛', T.filterModels(null), []);
+
+// ---- redact：凭证绝不进浏览器（红线 3）----
+const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln';
+const redacted = T.redact(
+  `Authorization: Bearer abc.def-123\nurl=/x?access_token=sekret&a=1 jwt=${jwt}`,
+);
+check(
+  'redact：Bearer 与 token= 被打码',
+  !redacted.includes('abc.def-123') && !redacted.includes('sekret'),
+  redacted,
+);
+check('redact：JWT 被打码', !redacted.includes('eyJhbGciOiJIUzI1NiJ9'), redacted);
+check('redact：非敏感部分保留', redacted.includes('/x?access_token=[redacted]&a=1'), redacted);
+expectEqual('redact：数字原样', T.redact(42), '42');
+
+// ---- buildPreferencePayload：永远提交完整停用数组（用例 10 的纯逻辑底座）----
+expectEqual(
+  '偏好：停用一项时保留已有停用项',
+  T.buildPreferencePayload(catalog, { toggleId: 'pro', enabled: false }),
+  { disabledModels: ['qwen4-max', 'pro'] },
+);
+expectEqual(
+  '偏好：启用一项时从数组移除',
+  T.buildPreferencePayload(catalog, { toggleId: 'qwen4-max', enabled: true }),
+  { disabledModels: [] },
+);
+
+// ---- summaryOf / stateOf / hasContractV2 ----
+expectEqual('摘要：无状态', T.summaryOf(null), '复用千问办公桌面 App 登录态');
+expectEqual('摘要：未登录', T.summaryOf({ status: 'signed-out' }), '未登录');
+expectEqual(
+  '摘要：登录 + 剩余天数',
+  T.summaryOf({ status: 'signed-in', health: { auth: { remainingMs: 3.6 * 86400000 } } }),
+  '已登录 · 剩 3 天',
+);
+check('hasContractV2：无 health 视为老后端', T.hasContractV2({ status: 'signed-in' }) === false);
+check('hasContractV2：health 对象视为 v2', T.hasContractV2({ health: {} }) === true);
+expectEqual(
+  'stateOf：有快照时保留旧数据（失败不白屏）',
+  T.stateOf({ data: { status: 'signed-in' }, error: 'HTTP 500' }),
+  { status: 'signed-in' },
+);
+expectEqual('stateOf：只有错误时降级为 unavailable', T.stateOf({ data: null, error: 'HTTP 500' }), {
+  status: 'unavailable',
+  error: { message: 'HTTP 500' },
+});
+expectEqual(
+  'stateOf：initialState 只在 store 无数据时兜底',
+  T.stateOf({ data: null, error: null }, { status: 'signed-in' }),
+  { status: 'signed-in' },
+);
+expectEqual(
+  'stateOf：store 有快照后压过静态 initialState',
+  T.stateOf({ data: { status: 'signed-in', remaining: 7 } }, { status: 'signed-in', remaining: 1 }),
+  { status: 'signed-in', remaining: 7 },
+);
+expectEqual('formatAgeSeconds：非有限值返回 null', T.formatAgeSeconds(undefined), null);
+expectEqual('formatAgeSeconds：毫秒取整秒', T.formatAgeSeconds(125000), 125);
+
+// ---- statusStore：引用计数 / 零订阅者停表 / 并发去重 ----
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+async function flushAll() {
+  for (let i = 0; i < 5; i += 1) await flush();
+}
+
+function makeFakeClock() {
+  let clock = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const scheduled = [];
+  return {
+    now: () => clock,
+    scheduled,
+    setTimer(fn, ms) {
+      const id = nextId++;
+      scheduled.push(ms);
+      timers.set(id, { fn, at: clock + ms });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    pending: () => timers.size,
+    async advance(ms) {
+      clock += ms;
+      for (const [id, entry] of [...timers]) {
+        if (entry.at <= clock) {
+          timers.delete(id);
+          entry.fn();
+        }
+      }
+      await flushAll();
+    },
+  };
+}
+
+{
+  const clock = makeFakeClock();
+  let loads = 0;
+  let hidden = false;
+  const store = T.createStatusStore({
+    load: async () => {
+      loads += 1;
+      return { status: 'signed-in', remaining: 1 };
+    },
+    now: clock.now,
+    isHidden: () => hidden,
+    random: () => 0.5,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  const off1 = store.subscribe(() => {});
+  await flushAll();
+  expectEqual('store：首个订阅立即拉一次', loads, 1);
+  check(
+    'store：首个订阅后排上定时器',
+    store.stats().timer === true && store.stats().running === true,
+  );
+
+  const off2 = store.subscribe(() => {});
+  await flushAll();
+  expectEqual('store：第二个订阅不重复拉取', loads, 1);
+  expectEqual('store：订阅计数为 2', store.stats().subscribers, 2);
+
+  off1();
+  expectEqual('store：退订一个仍保留定时器', store.stats().subscribers, 1);
+  check('store：仍有订阅者时定时器存活', store.stats().timer === true);
+
+  off2();
+  expectEqual('store：零订阅者', store.stats().subscribers, 0);
+  check('store：零订阅者自动停表', store.stats().timer === false && clock.pending() === 0);
+
+  await store.refresh();
+  expectEqual('store：零订阅者时 refresh 不发请求', loads, 1);
+  off2();
+  expectEqual('store：重复退订不产生负数计数', store.stats().subscribers, 0);
+
+  const off3 = store.subscribe(() => {});
+  await flushAll();
+  expectEqual('store：重新订阅后恢复拉取', loads, 2);
+  expectEqual('store：正常间隔 60s', clock.scheduled[clock.scheduled.length - 1], 60000);
+
+  hidden = true;
+  await clock.advance(60000);
+  expectEqual('store：隐藏页拉取后改排 300s', clock.scheduled[clock.scheduled.length - 1], 300000);
+  hidden = false;
+  off3();
+  store.dispose();
+}
+
+{
+  const clock = makeFakeClock();
+  let loads = 0;
+  let release = null;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const store = T.createStatusStore({
+    load: async () => {
+      loads += 1;
+      await gate;
+      return { status: 'signed-in' };
+    },
+    now: clock.now,
+    isHidden: () => false,
+    random: () => 0.5,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  const off = store.subscribe(() => {});
+  await flushAll();
+  const a = store.refresh();
+  const b = store.refresh();
+  check('store：并发 refresh 去重为同一个 in-flight', a === b && store.stats().inFlight === true);
+  release();
+  await a;
+  await flushAll();
+  expectEqual('store：并发期间只发一次请求', loads, 1);
+  off();
+  store.dispose();
+}
+
+if (failures > 0 || pureFailures > 0) {
+  console.error(`\n❌ ${failures + pureFailures} 项检查失败`);
   process.exit(1);
 }
 console.log('\n✅ client.js 渲染检查全部通过');
