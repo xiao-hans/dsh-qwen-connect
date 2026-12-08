@@ -38,13 +38,40 @@ import { buildInferBody, createSignerSession } from './signer-session.js';
 import { resolveGatewayEndpoint, relaxTlsForVpc } from './endpoint.js';
 import { findModelInfo, normalizeModelKey } from './models.js';
 import { recordSample } from './perf.js';
-import { trace as appendTrace } from './trace.js';
+import { createMetrics } from './metrics.js';
+import { trace as appendTrace, flushTrace } from './trace.js';
+import * as credentialSeam from './credentials-seam.js';
 
 /** shim 对外暴露的 OpenAI 兼容路径。 */
 export const CHAT_COMPLETIONS_PATH = '/v1/chat/completions';
 
 /** 默认的上游流空闲上限（毫秒）。 */
 export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+
+/**
+ * 上游 401/403 时让凭证缓存失效：优先用注入依赖（测试/宿主），否则走接缝
+ * 的 `invalidateCredential`。任何异常都不得影响请求本身的错误语义。
+ *
+ * @param {any} deps
+ * @param {string} reason
+ * @returns {boolean} 是否真的调用了失效入口
+ */
+function invalidateUpstreamCredential(deps, reason) {
+  const invalidate =
+    typeof deps?.invalidateCredential === 'function'
+      ? deps.invalidateCredential
+      : credentialSeam.invalidateCredential;
+  if (typeof invalidate !== 'function') return false;
+  try {
+    const result = invalidate(reason);
+    if (result !== null && typeof result === 'object' && typeof result.catch === 'function') {
+      result.catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 「已拿到 200 但一直无正文」的放弃上限（毫秒）。
@@ -525,6 +552,8 @@ export function createChatShimHandler(deps) {
   const headerTimeoutMs = deps.getHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
   const log = deps.logger ?? {};
   const signerFactory = deps.signerFactory ?? createSignerSession;
+  // 请求指标窗口。可由上层注入以便状态接口读取同一份数据；缺省自建。
+  const metrics = deps.metrics ?? createMetrics();
   // 共享密钥：优先用调用方传入的（startChatShim 会生成并传入），
   // 否则在此处生成——保证「无密钥即拒绝」始终成立，密钥绝不缺省为空。
   const sharedSecret = deps.sharedSecret ?? generateSharedSecret();
@@ -532,13 +561,25 @@ export function createChatShimHandler(deps) {
   let sessionPromise = null;
   /** 会话对应的 token，用于在凭据变更时失效。 */
   let sessionToken = null;
+  /**
+   * 正在构建中的会话（单飞）。
+   *
+   * 为什么不能只缓存 `sessionPromise`：凭据没有 token 时（空 token）上面的
+   * 复用条件不成立，并发请求会各自 `signerFactory()` 一次，同时建出 N 个
+   * WASM 上下文——主线程被占满，正是「首字节很慢」的放大器。这里让所有
+   * 在构建窗口内到达的请求共享同一个 Promise。
+   */
+  let sessionBuild = null;
   /** 只对当前网关放行 TLS 的 fetch；公有云保持全局 fetch。 */
   let gatewayFetch = globalThis.fetch;
 
   /** 取（或重建）签名会话。token 变化时自动重建。 */
   async function getSession() {
+    const credentialStartedAt = performance.now();
     const credential = await deps.getCredential();
+    metrics.recordStage('credential', performance.now() - credentialStartedAt);
     const token = credential?.token ?? '';
+    if (sessionBuild !== null && sessionBuild.token === token) return sessionBuild.promise;
     if (sessionPromise !== null && token !== '' && token === sessionToken) return sessionPromise;
     if (sessionPromise !== null) {
       // 凭据已变更：释放旧会话
@@ -549,15 +590,33 @@ export function createChatShimHandler(deps) {
     // 租户保持缺省。deps.endpoint 显式传入时优先（测试/覆盖口）。
     const resolvedEndpoint = deps.endpoint ?? resolveGatewayEndpoint(credential);
     gatewayFetch = relaxTlsForVpc(resolvedEndpoint);
-    sessionPromise = signerFactory({
-      credential,
-      endpoint: resolvedEndpoint,
-      ...(deps.identity === undefined ? {} : { identity: deps.identity }),
-    });
-    sessionPromise.catch(() => {
-      sessionPromise = null;
-      sessionToken = null;
-    });
+    const signStartedAt = performance.now();
+    const build = Promise.resolve()
+      .then(() =>
+        signerFactory({
+          credential,
+          endpoint: resolvedEndpoint,
+          ...(deps.identity === undefined ? {} : { identity: deps.identity }),
+        }),
+      )
+      .then((session) => {
+        metrics.recordStage('sign', performance.now() - signStartedAt);
+        return session;
+      });
+    sessionBuild = { token, promise: build };
+    sessionPromise = build;
+    build.then(
+      () => {
+        if (sessionBuild !== null && sessionBuild.promise === build) sessionBuild = null;
+      },
+      () => {
+        if (sessionBuild !== null && sessionBuild.promise === build) sessionBuild = null;
+        if (sessionPromise === build) {
+          sessionPromise = null;
+          sessionToken = null;
+        }
+      },
+    );
     return sessionPromise;
   }
 
@@ -576,15 +635,50 @@ export function createChatShimHandler(deps) {
     // 处理器抛异常后由外层回了 500。
     let stage = 'request-in';
     let settled = false;
+    /** 会话就绪时刻，用于阶段耗时（header = 就绪 → 响应头）。 */
+    let sessionReadyAt = null;
+    /** 上游响应头到达时刻，用于 first-content 阶段耗时。 */
+    let headersAt = null;
+    /** 每个请求只允许记一次指标，避免 reject/close/finally 重复计数。 */
+    let metricsRecorded = false;
+    const recordChat = (entry) => {
+      if (metricsRecorded) return;
+      metricsRecorded = true;
+      try {
+        metrics.recordChat({ ...entry, totalMs: Date.now() - reqT0, stage: entry.stage ?? stage });
+      } catch {
+        /* 指标绝不反过来弄挂请求 */
+      }
+    };
+    /** 每个请求最多触发一次凭证失效，避免多帧/重试重复清理。 */
+    let credentialInvalidated = false;
+    const invalidateCredentialOnce = (status) => {
+      if (credentialInvalidated) return;
+      credentialInvalidated = true;
+      const notified = invalidateUpstreamCredential(deps, 'upstream-auth-error');
+      trace('credential-invalidated', {
+        reason: 'upstream-auth-error',
+        status,
+        // trace-sink 只放行白名单字段，用 code 承载「是否真的调用了接缝」。
+        code: notified ? 'notified' : 'skipped',
+      });
+    };
     /** 提前返回统一出口：先留痕，再回错误。 */
     const reject = (reason, status, message, type) => {
+      const stageAtReject = stage;
       stage = `reject:${reason}`;
       // 客户端已挂时 close 监听可能先记了一行 request-end：同一请求只允许
       // 一条终止记录，否则下游统计会重复计数。
       if (!settled) {
         settled = true;
         trace('reject', { reason, status, ms: Date.now() - reqT0, message });
+        recordChat({ ok: false, code: reason, stage: stageAtReject });
       }
+      // 这里**不能** await 刷盘：提前返回的错误可能发生在请求体还没读完时
+      //（如非环回 Host），一旦让出事件循环，HTTP 解析器会先于我们处理多余的
+      // 请求体字节并直接回 400，把本该是 403 的判定结果吞掉。
+      // 收尾行由批量刷盘追上（观测器按轮询读取），不影响响应正确性。
+      void flushTrace();
       jsonError(res, status, message, type);
     };
     res.on('close', () => {
@@ -597,6 +691,7 @@ export function createChatShimHandler(deps) {
         ms: Date.now() - reqT0,
       });
       settled = true;
+      recordChat({ ok: false, code: res.writableEnded === true ? 'HANDLER_ERROR' : 'CLIENT_ABORT' });
     });
     if (req.method !== 'POST') {
       reject('method', 405, 'method not allowed', 'invalid_request_error');
@@ -658,6 +753,7 @@ export function createChatShimHandler(deps) {
       return;
     }
     stage = 'session-ready';
+    sessionReadyAt = Date.now();
 
     // ---- 向上游发起签名请求 ------------------------------------------
     // 重试策略借鉴 Buddy2api 的 RETRYABLE_STATUS：仅对可重试状态码（限流/网关瞬时故障）
@@ -706,10 +802,14 @@ export function createChatShimHandler(deps) {
         upstreamRequestIds,
         contentType: upstream.headers.get('content-type'),
       });
+      headersAt = Date.now();
+      if (sessionReadyAt !== null) metrics.recordStage('header', headersAt - sessionReadyAt);
     } catch (error) {
       settled = true;
       trace('upstream-fail', { ms: Date.now() - reqT0, error: safeMessage(error) });
+      recordChat({ ok: false, code: 'UPSTREAM_FAIL' });
       log.warn?.('dsh-qwen-connect: upstream request failed', safeMessage(error));
+      await flushTrace();
       jsonError(res, 502, safeMessage(error), 'api_error');
       return;
     }
@@ -719,7 +819,13 @@ export function createChatShimHandler(deps) {
       const text = await upstream.text().catch(() => '');
       settled = true;
       trace('upstream-rejected', { ms: Date.now() - reqT0, status: upstream.status });
+      recordChat({ ok: false, code: upstream.status >= 500 ? 'UPSTREAM_5XX' : 'UPSTREAM_REJECTED' });
+      // 401/403 说明当前凭证已不可用：清掉缓存，下一次请求重新取凭据。
+      if (upstream.status === 401 || upstream.status === 403) {
+        invalidateCredentialOnce(upstream.status);
+      }
       log.warn?.('dsh-qwen-connect: upstream rejected', upstream.status);
+      await flushTrace();
       jsonError(res, upstream.status, safeMessage(text) || 'upstream error', 'api_error');
       return;
     }
@@ -739,7 +845,9 @@ export function createChatShimHandler(deps) {
 
     const chunkId = `chatcmpl-${requestId}`;
     const created = Math.floor(Date.now() / 1000);
-    const parser = new SseParser();
+    const parser = new SseParser({
+      onDrop: (event) => trace('sse-dropped', { ...event, count: event.frames }),
+    });
     let finished = false;
     let clientGone = false;
     /** 上游在流中途报错；置位后不得再补正常收尾帧，否则会掩盖真实错误。 */
@@ -772,6 +880,10 @@ export function createChatShimHandler(deps) {
       thinkingChars,
       toolCallsEmitted,
       usageSeen: usage !== null,
+      // SSE 丢帧观测：计数 + 最近一条结构化丢弃原因（无丢弃时 null）。
+      droppedFrames: parser.droppedFrames,
+      sseDropEventsRecorded: parser.dropEvents.length,
+      lastDropReason: parser.lastDrop?.reason ?? null,
       eventLoopDelayMs: eventLoopDelay.max === 0 ? null : {
         resolutionMs: 20,
         max: eventLoopDelay.max / 1e6,
@@ -826,6 +938,8 @@ export function createChatShimHandler(deps) {
         //   503 Model catalog unavailable             —— 上游模型目录服务不可用
         // 状态码是这三者唯一的判据，因此按 `HTTP <code>: <message>` 透传。
         const status = frame.error.status;
+        // 流内 401/403：上游把鉴权失败塞进 HTTP 200 的 SSE 错误帧。
+        if (status === 401 || status === 403) invalidateCredentialOnce(status);
         const message =
           typeof status === 'number' && status > 0
             ? `HTTP ${status}: ${frame.error.message}`
@@ -846,6 +960,7 @@ export function createChatShimHandler(deps) {
           if (firstContentAt === null) {
             firstContentAt = Date.now();
             trace('first-content', { ms: firstContentAt - reqT0 });
+            metrics.recordStage('first-content', firstContentAt - (headersAt ?? reqT0));
           }
           outputChars += frame.delta.content.length;
         }
@@ -916,6 +1031,15 @@ export function createChatShimHandler(deps) {
           deadlineMs,
           watchdogDelayMs: Math.max(0, performance.now() - dueAt),
           ...streamDiagnostics(),
+        });
+        // 看门狗一到就把失败记进指标：即便随后的收尾（告知客户端 + abort）
+        // 又拖住，这次事故也必须出现在成功率里。
+        recordChat({
+          ok: false,
+          code: 'IDLE_TIMEOUT',
+          stage: 'stream',
+          ttftMs: firstContentAt === null ? null : firstContentAt - reqT0,
+          outputChars,
         });
         if (!res.writableEnded) {
           try {
@@ -1068,8 +1192,9 @@ export function createChatShimHandler(deps) {
     } finally {
       clearTimeout(idleTimer.current);
       eventLoopDelay.disable();
+      const endedAt = Date.now();
       trace('stream-end', {
-        ms: Date.now() - reqT0,
+        ms: endedAt - reqT0,
         clientGone,
         errored,
         finished,
@@ -1077,10 +1202,36 @@ export function createChatShimHandler(deps) {
         abortReason: upstreamAbort.signal.aborted ? safeMessage(upstreamAbort.signal.reason) : null,
         ...streamDiagnostics(),
       });
+      // SSE 丢帧写入真实指标：接缝状态接口读到的 sse.droppedFrames 即最近一条流。
+      try {
+        metrics.recordSse({ droppedFrames: parser.droppedFrames });
+      } catch {
+        /* 指标绝不反过来弄挂请求 */
+      }
+      // 指标：每个已结束的流都记一次（成功、失败、超时、abort、空回答都算）。
+      // `ok` 需要真有正文或工具调用，纯思考的空回答按失败记——这正是用户
+      // 感知到的「没回答」。
+      const streamOk = !errored && !idleFired && !clientGone && (outputChars > 0 || toolCallsEmitted);
+      const streamCode = streamOk
+        ? 'OK'
+        : idleFired
+          ? 'IDLE_TIMEOUT'
+          : errored
+            ? 'UPSTREAM_ERROR'
+            : clientGone
+              ? 'CLIENT_ABORT'
+              : 'EMPTY_RESPONSE';
+      metrics.recordStage('stream', endedAt - (firstContentAt ?? headersAt ?? reqT0));
+      recordChat({
+        ok: streamOk,
+        code: streamCode,
+        ttftMs: firstContentAt === null ? null : firstContentAt - reqT0,
+        firstContentMs: firstContentAt === null ? null : firstContentAt - reqT0,
+        outputChars,
+      });
       // 性能采样：只在「有正文且未出错」时记录——失败请求与纯思考无正文的
       // 请求会污染速率统计（分母极小或为 0）。recordSample 内部还会再校验。
       if (firstContentAt !== null && !errored) {
-        const endedAt = Date.now();
         const genMs = endedAt - firstContentAt;
         recordSample({
           ttftMs: firstContentAt - startedAt,
@@ -1089,6 +1240,9 @@ export function createChatShimHandler(deps) {
           outputChars,
         });
       }
+      // 与提前返回同一契约：收尾行先落盘，再结束响应。异步刷盘不阻塞事件循环，
+      // 但客户端拿到流的最后一个字节时，磁盘上必然已有这条请求的完整时间线。
+      await flushTrace();
       if (!res.writableEnded) {
         try {
           res.end();

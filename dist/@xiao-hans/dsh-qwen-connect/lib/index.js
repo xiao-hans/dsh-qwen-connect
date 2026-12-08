@@ -23,7 +23,6 @@ import {
   QWENWORK_PROVIDER,
   catalogForCard,
   preferredCatalog,
-  getCatalogMeta,
   setModelPreferences,
   toPiModel,
 } from './models.js';
@@ -35,11 +34,14 @@ import { createCatalogRefresher } from './model-catalog.js';
 import {
   getAccountContext,
   getValidCredential,
+  invalidateCredential,
   isWired,
 } from './credentials-seam.js';
 import { registerQwenWorkStatusRoute } from './web-status.js';
 import { perfSummary } from './perf.js';
 import { installStallGuard } from './stall-guard.js';
+import { createMetrics } from './metrics.js';
+import { traceSnapshot, disposeTrace } from './trace.js';
 
 /** 稳定的 Cordis 插件名。 */
 export const name = 'llm-qwenwork';
@@ -135,36 +137,41 @@ function imageDepsFrom(ctx) {
 }
 
 /**
- * 目录刷新器单例。
- *
- * 惰性创建：模块加载期不去碰凭据（未登录时 getValidCredential 会抛，
- * 而 apply() 永远不得抛）。凭据每次拉取现取，因此登录态变化无需重建。
+ * 目录变更的宿主通知订阅者。每个 apply() 注册自己的 notify（重建 profiles +
+ * emit），卸载时移除；模块级只保留这个 Set，不持有任何 ctx。
  */
-let catalogRefresher = null;
+const catalogChangeListeners = new Set();
+
+function notifyCatalogChangeHosts() {
+  for (const notify of catalogChangeListeners) {
+    try {
+      notify();
+    } catch {
+      /* 单个订阅者失败不影响其他人，也不影响目录已更新 */
+    }
+  }
+}
+
 /**
- * 目录刷新成功后的宿主通知回调（由 apply() 注入）。
- *
- * 刷新器是模块级单例、且构造早于 adapter 的 `invalidate` 存在，所以用可变的
- * 模块级函数接缝：apply() 拿到 `invalidate` 与 `ctx` 后把它替换成真正的
- * 「重建 profiles + 通知宿主重读模型列表」动作。这里包一层不变，是为了让
- * `createCatalogRefresher` 的 `onCatalogChanged` 永远指向同一个稳定引用。
+ * 兼容独立使用 `createQwenWorkAdapter()` 的调用方：apply() 之外的场景没有
+ * per-ctx 刷新器，退回进程级单例（不持有 ctx）。
  */
-let notifyCatalogChanged = null;
-function getCatalogRefresher(logger) {
-  if (catalogRefresher === null) {
-    catalogRefresher = createCatalogRefresher({
+let fallbackCatalogRefresher = null;
+function getFallbackCatalogRefresher() {
+  if (fallbackCatalogRefresher === null) {
+    fallbackCatalogRefresher = createCatalogRefresher({
       getCredential: getValidCredential,
-      ...(logger === undefined ? {} : { logger }),
       onCatalogChanged: () => {
         try {
-          notifyCatalogChanged?.();
+          invalidateCredential('catalog-changed');
         } catch {
-          /* 通知失败不影响目录已更新 */
+          /* 凭据失效失败不影响目录已更新 */
         }
+        notifyCatalogChangeHosts();
       },
     });
   }
-  return catalogRefresher;
+  return fallbackCatalogRefresher;
 }
 
 /**
@@ -179,8 +186,10 @@ function getCatalogRefresher(logger) {
  *        图片链路接入点。由 apply() 从 ctx 取 DSH 的附件服务后传入
  *        （与官方 provider 的做法一致：`ctx.get('attachments')`）。
  *        不传时模型只能收文本——但那时模型描述符也不应声明 image。
+ * @param {{ ensureFresh: () => boolean, getMeta: () => object } | null} [catalogRefresher]
+ *        apply() 传入 per-ctx 刷新器；独立调用时省略，退回进程级单例。
  */
-function createQwenWorkAdapter(getBaseUrl, getSharedSecret, image = {}) {
+function createQwenWorkAdapter(getBaseUrl, getSharedSecret, image = {}, catalogRefresher = null) {
   // 图片能力**由附件服务是否可用决定**：只有 pi-ai 拿到了
   // `resolveAttachments`，声明 image 才是真的能用；否则声明了也会在
   // 发图时抛错。两者必须同步，这是本项目反复出现的「声明与实现一致」原则。
@@ -189,7 +198,7 @@ function createQwenWorkAdapter(getBaseUrl, getSharedSecret, image = {}) {
     // 读目录顺手触发一次「到期才拉」的后台刷新：宿主侧 getModels 是同步的，
     // 不能 await；本次返回当前生效目录，下次读取自然拿到新值。
     try {
-      getCatalogRefresher().ensureFresh();
+      (catalogRefresher ?? getFallbackCatalogRefresher()).ensureFresh();
     } catch {
       /* 刷新器不可用不影响目录返回 */
     }
@@ -311,6 +320,25 @@ let shimPromise = null;
 let shimBaseUrl = null;
 /** shim 就绪后缓存的共享密钥；未就绪为 null（绝不下发浏览器）。 */
 let shimSharedSecret = null;
+/** 仍在运行、依赖 shim 的 apply() 实例数；最后一个卸载时才真正关闭。 */
+let shimUsers = 0;
+/** 测试/诊断用：close 实际被调用的次数。 */
+let shimCloses = 0;
+/** 测试注入点；生产环境恒为 null。 */
+let shimFactory = null;
+
+/**
+ * 仅供单测替换 shim 启动实现，避免生命周期测试真的拉起 WASM/签名会话。
+ * 传 null 恢复默认实现。
+ */
+export function __setChatShimFactoryForTest(factory) {
+  shimFactory = typeof factory === 'function' ? factory : null;
+}
+
+/** 生命周期测试观测点。 */
+export function __lifecycleStats() {
+  return { shimUsers, shimCloses, catalogChangeListeners: catalogChangeListeners.size };
+}
 
 /**
  * 惰性启动环回聊天 shim。
@@ -326,6 +354,7 @@ export async function ensureChatShim(opts = {}) {
   if (shimBaseUrl !== null) return shimBaseUrl;
   if (shimPromise === null) {
     shimPromise = (async () => {
+      if (shimFactory !== null) return shimFactory({ logger: opts.logger });
       // 从约定入口导入（实现在 chat-shim.js，signer-shim.js 是稳定转发层）
       const { startChatShim } = await import('./signer-shim.js');
       const { getValidCredential } = await import('./credentials-seam.js');
@@ -361,12 +390,19 @@ export async function stopChatShim() {
   shimBaseUrl = null;
   shimSharedSecret = null;
   if (pending === null) return;
+  shimCloses += 1;
   try {
     const shim = await pending;
     await shim.close();
   } catch {
     /* 已失败或已关闭 */
   }
+}
+
+/** apply() 卸载时释放一个 shim 引用；归零才关闭监听端口。 */
+async function releaseChatShimUser() {
+  if (shimUsers > 0) shimUsers -= 1;
+  if (shimUsers === 0) await stopChatShim();
 }
 
 /** 当前 shim 的 baseUrl（未就绪返回 null）。 */
@@ -379,6 +415,167 @@ export function chatShimSharedSecret() {
   return shimSharedSecret;
 }
 
+/** 仍在使用 trace 单例的 apply() 实例数。 */
+let traceUsers = 0;
+/** 仍在使用凭证接缝缓存的 apply() 实例数。 */
+let credentialUsers = 0;
+/** 每个 ctx 的装配状态：测试与诊断可读，宿主侧不依赖。 */
+const applyStates = new WeakMap();
+
+/** 仅供生命周期单测读取 per-ctx 状态。 */
+export function __getApplyState(ctx) {
+  return applyStates.get(ctx) ?? null;
+}
+
+/**
+ * 卡片状态缓存（T3b 的 `createStatusCache` 契约在 T3a 先落地）。
+ *
+ * 只缓存一份脱敏后的状态快照；invalidate 递增 generation，使旧的在途加载
+ * 结果无法回写。加载失败时若旧值仍在 staleOnErrorMs 内，返回 stale 旧值，
+ * 让卡片在瞬时上游故障时保持可见。
+ */
+function createStatusCache(options = {}) {
+  const ttlMs = options.ttlMs ?? 15_000;
+  const staleOnErrorMs = options.staleOnErrorMs ?? 120_000;
+  const now = options.now ?? Date.now;
+  const entries = new Map();
+  const generations = new Map();
+
+  const generationOf = (key) => generations.get(key) ?? 0;
+
+  async function get(key, load, opts = {}) {
+    const generation = opts.generation ?? generationOf(key);
+    const cached = entries.get(key);
+    const at = now();
+    if (!opts.force && cached !== undefined && at - cached.at <= ttlMs) {
+      return {
+        value: cached.value,
+        at: cached.at,
+        age: at - cached.at,
+        stale: false,
+        generation,
+      };
+    }
+    let value;
+    try {
+      value = await load();
+    } catch (error) {
+      if (cached !== undefined && at - cached.at <= staleOnErrorMs) {
+        return {
+          value: cached.value,
+          at: cached.at,
+          age: at - cached.at,
+          stale: true,
+          generation,
+          error,
+        };
+      }
+      throw error;
+    }
+    const stamp = now();
+    if (generationOf(key) === generation) entries.set(key, { value, at: stamp });
+    return {
+      value,
+      at: stamp,
+      age: 0,
+      stale: false,
+      generation,
+      ...(generationOf(key) === generation ? {} : { superseded: true }),
+    };
+  }
+
+  function invalidate(key, reason = 'unspecified') {
+    if (typeof key !== 'string' || key === '') {
+      clear();
+      return { key: null, reason, generation: null };
+    }
+    const nextGeneration = generationOf(key) + 1;
+    generations.set(key, nextGeneration);
+    entries.delete(key);
+    return { key, reason, generation: nextGeneration };
+  }
+
+  function clear() {
+    entries.clear();
+  }
+
+  function stats() {
+    return { size: entries.size, keys: [...entries.keys()] };
+  }
+
+  return { get, invalidate, clear, stats };
+}
+
+/**
+ * 每个 apply() 独占的状态。模块级只保留不持有 ctx 的共享资源（shim / trace /
+ * 凭证缓存）及其引用计数。
+ */
+function createApplyState(ctx) {
+  const state = {
+    ctx,
+    metrics: createMetrics(),
+    statusCache: createStatusCache(),
+    catalogRefresher: null,
+    deps: null,
+    disposers: [],
+    cleaned: false,
+    shimHeld: false,
+    track(dispose) {
+      if (typeof dispose === 'function') state.disposers.push(dispose);
+    },
+  };
+  traceUsers += 1;
+  credentialUsers += 1;
+  state.cleanup = async () => {
+    if (state.cleaned) return;
+    state.cleaned = true;
+    applyStates.delete(ctx);
+    for (let index = state.disposers.length - 1; index >= 0; index -= 1) {
+      try {
+        await state.disposers[index]();
+      } catch {
+        /* 卸载路径不得抛 */
+      }
+    }
+    state.disposers.length = 0;
+    try {
+      state.catalogRefresher?.dispose();
+    } catch {
+      /* 幂等清理失败不阻断后续释放 */
+    }
+    try {
+      state.statusCache.clear();
+    } catch {
+      /* 同上 */
+    }
+    traceUsers = Math.max(0, traceUsers - 1);
+    if (traceUsers === 0) {
+      try {
+        disposeTrace();
+      } catch {
+        /* trace 关闭失败不影响卸载 */
+      }
+    }
+    credentialUsers = Math.max(0, credentialUsers - 1);
+    if (credentialUsers === 0) {
+      try {
+        invalidateCredential('plugin-dispose');
+      } catch {
+        /* 凭证缓存清理失败不影响卸载 */
+      }
+    }
+    try {
+      if (state.shimHeld) {
+        state.shimHeld = false;
+        await releaseChatShimUser();
+      }
+    } catch {
+      /* shim 关闭失败不影响卸载 */
+    }
+  };
+  return state;
+}
+
 /**
  * 插件装配。
  *
@@ -386,6 +583,46 @@ export function chatShimSharedSecret() {
  * @param {any} config
  */
 export function apply(ctx, config) {
+  const state = createApplyState(ctx);
+  applyStates.set(ctx, state);
+  try {
+    applyPlugin(ctx, config, state);
+  } catch (error) {
+    ctx.logger?.error?.('dsh-qwen-connect: apply failed', error);
+    void state.cleanup();
+  }
+}
+
+function applyPlugin(ctx, config, state) {
+  try {
+    ctx.effect(() => state.cleanup);
+  } catch (error) {
+    ctx.logger?.warn?.('dsh-qwen-connect: lifecycle cleanup hook unavailable', error);
+  }
+
+  state.catalogRefresher = createCatalogRefresher({
+    getCredential: getValidCredential,
+    ...(ctx.logger === undefined ? {} : { logger: ctx.logger }),
+    onCatalogChanged: () => {
+      try {
+        invalidateCredential('catalog-changed');
+      } catch {
+        /* 凭据失效失败不影响目录已更新 */
+      }
+      try {
+        state.statusCache.invalidate('account', 'catalog-changed');
+      } catch {
+        /* 状态缓存清理失败不影响目录已更新 */
+      }
+      try {
+        state.notifyChanged?.();
+      } catch {
+        /* 宿主通知失败不影响目录已更新 */
+      }
+    },
+  });
+  state.track(() => state.catalogRefresher.dispose());
+
   // ---- 模型偏好（开关 / 默认项）先于一切装载 ---------------------------
   // provider 注册与卡片都要读到同一份偏好，因此在 apply() 开头装载。
   // 读盘失败退化成「全部启用 + 无用户默认」——绝不影响 provider 注册。
@@ -403,40 +640,55 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 偏好变更后让宿主重读模型列表。与目录刷新同一条链路（见下方
-   * notifyCatalogChanged）：关掉的模型必须立刻从选择器消失，否则「开关」
-   * 只是卡片上的装饰。
+   * 偏好变更后让宿主重读模型列表。与目录刷新同一条链路：关掉的模型必须
+   * 立刻从选择器消失，否则「开关」只是卡片上的装饰。
    */
   const onPreferencesChanged = () => {
-    notifyCatalogChanged?.();
+    try {
+      state.statusCache.invalidate('account', 'preferences-changed');
+    } catch {
+      /* 缓存清理失败不影响写回结果 */
+    }
+    notifyCatalogChangeHosts();
   };
 
   // ---- 设置卡片数据源 ------------------------------------------------
   // 无论 provider 是否注册成功，卡片都要能显示——它是阶段 B 的主要可见成果。
+  state.deps = {
+    getAccountContext,
+    tokenAvailable: isWired,
+    models: catalogForCard,
+    // 目录来源元信息：卡片据此如实标注「上游实时 / 静态兜底 / 已过期」。
+    // 读状态也是一次合理的刷新时机（卡片展开即拉取）。
+    catalog: () => {
+      try {
+        state.catalogRefresher.ensureFresh();
+      } catch {
+        /* 刷新失败不影响返回上次目录 */
+      }
+      return state.catalogRefresher.getMeta();
+    },
+    // 上游实测性能（首 token 延迟 / 输出速率）——由 shim 采样累积。
+    perf: perfSummary,
+    provider: QWENWORK_PROVIDER,
+    // 偏好写回：落盘 + 生效 + 通知宿主，三步在一个动作里完成。
+    setPreferences: (patch) => {
+      const saved = updateModelPreferences(patch, {
+        apply: applyPreferences,
+        logger: ctx.logger,
+      });
+      onPreferencesChanged();
+      return { persisted: saved.persisted, ...saved.values };
+    },
+    // T3b 只消费这些字段，无需再改 lib/index.js。
+    snapshotMetrics: () => state.metrics.snapshot(),
+    snapshotDiagnostics: () => traceSnapshot(),
+    invalidateStatus: (reason = 'unspecified', key = 'account') =>
+      state.statusCache.invalidate(key, reason),
+    statusCache: state.statusCache,
+  };
   ctx.inject(['webServer'], (webCtx) => {
-    registerQwenWorkStatusRoute(webCtx, {
-      getAccountContext,
-      tokenAvailable: isWired,
-      models: catalogForCard,
-      // 目录来源元信息：卡片据此如实标注「上游实时 / 静态兜底 / 已过期」。
-      // 读状态也是一次合理的刷新时机（卡片展开即拉取）。
-      catalog: () => {
-        getCatalogRefresher(ctx.logger).ensureFresh();
-        return getCatalogMeta();
-      },
-      // 上游实测性能（首 token 延迟 / 输出速率）——由 shim 采样累积。
-      perf: perfSummary,
-      provider: QWENWORK_PROVIDER,
-      // 偏好写回：落盘 + 生效 + 通知宿主，三步在一个动作里完成。
-      setPreferences: (patch) => {
-        const saved = updateModelPreferences(patch, {
-          apply: applyPreferences,
-          logger: ctx.logger,
-        });
-        onPreferencesChanged();
-        return { persisted: saved.persisted, ...saved.values };
-      },
-    });
+    registerQwenWorkStatusRoute(webCtx, state.deps);
   });
 
   // ---- 设置持久化：自持 settings.json（见 lib/settings-store.js） ------
@@ -449,7 +701,7 @@ export function apply(ctx, config) {
   // ---- 「只说不做」自动续跑守卫 ----------------------------------------
   // 挂在 agent/turn-stopping 上，仅对 provider === 'qwenwork' 的轮次生效。
   try {
-    installStallGuard(ctx, { logger: ctx.logger });
+    state.track(installStallGuard(ctx, { logger: ctx.logger }));
   } catch (error) {
     ctx.logger?.warn?.('dsh-qwen-connect: stall-guard installation failed', error);
   }
@@ -459,7 +711,9 @@ export function apply(ctx, config) {
   // 已兜住所有异常（失败只标脏并保留静态兜底），这里再包一层 try/catch
   // 兜住「刷新器构造本身失败」——apply() 永不抛是红线。
   try {
-    void getCatalogRefresher(ctx.logger).refresh();
+    if (config?.__test?.disableCatalogWarmup !== true) {
+      void state.catalogRefresher.refresh();
+    }
   } catch (error) {
     ctx.logger?.warn?.('dsh-qwen-connect: model catalog warm-up skipped', error);
   }
@@ -469,6 +723,8 @@ export function apply(ctx, config) {
   // 先启动 shim，再注册 provider：`getModels()` 才能拿到真实 baseUrl。
   // 即便 shim 启动失败（例如 wasm.bin 缺失），也照常注册 provider —— 让模型
   // 仍出现在选择器、设置卡片信息完整，同时对话请求给出明确错误。
+  shimUsers += 1;
+  state.shimHeld = true;
   void ensureChatShim({ logger: ctx.logger })
     .then((baseUrl) => {
       if (baseUrl === null) {
@@ -496,6 +752,8 @@ export function apply(ctx, config) {
       // 服务缺失时 **不** 传 resolveAttachments —— 此时模型描述符也不会声明
       // image（见 resolveImageSupport），保证「声明」与「能力」始终一致。
       imageDepsFrom(ctx),
+      // per-ctx 刷新器：卸载时随 state 一起 dispose，不残留全局单例。
+      state.catalogRefresher,
     );
     // 目录刷新成功后，把「重建 profiles + 通知宿主重读列表」挂到刷新器上。
     // 缺一不可：
@@ -503,7 +761,7 @@ export function apply(ctx, config) {
     //     快照并重新 setProvider（否则 memoized snapshot 里是旧目录）；
     //   - ctx.emit('llm/adapters-updated') 让宿主选择器真的发起一次重读。
     // 这正是 dsh-qoder-connect 的同名机制。
-    notifyCatalogChanged = () => {
+    const notify = () => {
       try {
         invalidate();
       } catch (error) {
@@ -515,6 +773,12 @@ export function apply(ctx, config) {
         ctx.logger?.warn?.('dsh-qwen-connect: emit adapters-updated failed', error);
       }
     };
+    state.notifyChanged = notify;
+    catalogChangeListeners.add(notify);
+    state.track(() => {
+      catalogChangeListeners.delete(notify);
+      if (state.notifyChanged === notify) state.notifyChanged = null;
+    });
     let releaseAdapter;
     let releaseDirectory;
     try {
@@ -528,27 +792,18 @@ export function apply(ctx, config) {
           declared: false,
         },
       ]);
-    } finally {
+    } catch (error) {
       if (releaseAdapter === undefined || releaseDirectory === undefined) {
         releaseAdapter?.();
         releaseDirectory?.();
-        notifyCatalogChanged = null;
       }
+      throw error;
     }
-    try {
-      ctx.effect(() => () => {
-        releaseAdapter?.();
-        releaseDirectory?.();
-        notifyCatalogChanged = null;
-      });
-    } catch {
-      releaseAdapter?.();
-      releaseDirectory?.();
-      notifyCatalogChanged = null;
-    }
+    state.track(releaseAdapter);
+    state.track(releaseDirectory);
     ctx.logger?.info?.('dsh-qwen-connect: qwenwork provider registered (phase A-2, shim-backed)');
   } catch (error) {
-    ctx.logger?.error('dsh-qwen-connect: provider registration failed', error);
+    ctx.logger?.error?.('dsh-qwen-connect: provider registration failed', error);
   }
 }
 

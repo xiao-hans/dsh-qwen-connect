@@ -22,6 +22,9 @@
 /** SSE 事件之间允许的最大缓冲；超过即视为上游异常，避免无限增长。 */
 export const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024;
 
+/** 结构化丢弃事件的保留上限（只留最近若干条，诊断结构不无界增长）。 */
+export const MAX_SSE_DROP_EVENTS = 32;
+
 /**
  * 增量式 SSE 解析器：喂入任意切分的字节/字符串，产出完整事件的 `data` 负载。
  *
@@ -33,13 +36,30 @@ export const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024;
  * ```
  */
 export class SseParser {
-  constructor() {
+  /**
+   * @param {{
+   *   onDrop?: (event: { reason: string, at: string, frames: number, bytes?: number }) => void,
+   *   maxBufferBytes?: number,
+   * }} [options]
+   */
+  constructor(options = {}) {
     /** @type {string} */
     this.buffer = '';
     /** 是否已看到 `[DONE]` 哨兵。 */
     this.done = false;
     /** 被丢弃的畸形帧计数（限流后供诊断）。 */
     this.droppedFrames = 0;
+    /** 最近一条结构化丢弃事件（无丢弃时为 null）。 */
+    this.lastDrop = null;
+    /** 有界的结构化丢弃事件环形记录，供 trace / metrics 观测。 */
+    this.dropEvents = [];
+    /** @type {number} */
+    this.maxBufferBytes =
+      Number.isFinite(options.maxBufferBytes) && options.maxBufferBytes > 0
+        ? options.maxBufferBytes
+        : MAX_SSE_BUFFER_BYTES;
+    /** @type {null | ((event: object) => void)} */
+    this.onDrop = typeof options.onDrop === 'function' ? options.onDrop : null;
     /**
      * 持久的 UTF-8 解码器。
      *
@@ -49,6 +69,34 @@ export class SseParser {
      * 把不完整序列暂存到下一次。
      */
     this.decoder = new TextDecoder('utf-8');
+  }
+
+  /**
+   * 记录一次丢弃：计数 + 有界事件 + 回调。回调异常绝不影响解析。
+   *
+   * @param {string} reason
+   * @param {{ bytes?: number }} [detail]
+   * @returns {{ reason: string, at: string, frames: number, bytes?: number }}
+   */
+  #drop(reason, detail = {}) {
+    this.droppedFrames += 1;
+    const event = {
+      reason,
+      at: new Date().toISOString(),
+      frames: this.droppedFrames,
+      ...detail,
+    };
+    this.lastDrop = event;
+    this.dropEvents.push(event);
+    if (this.dropEvents.length > MAX_SSE_DROP_EVENTS) this.dropEvents.shift();
+    if (this.onDrop !== null) {
+      try {
+        this.onDrop(event);
+      } catch {
+        /* 观测回调异常不得影响解析 */
+      }
+    }
+    return event;
   }
 
   /**
@@ -98,9 +146,10 @@ export class SseParser {
     const out = [];
 
     // 缓冲区无界增长保护：宁可丢弃并报告，也不让内存被拖垮
-    if (this.buffer.length > MAX_SSE_BUFFER_BYTES) {
-      this.droppedFrames += 1;
+    if (this.buffer.length > this.maxBufferBytes) {
+      const bytes = this.buffer.length;
       this.buffer = '';
+      this.#drop('buffer-overflow', { bytes });
       return out;
     }
 
@@ -119,7 +168,8 @@ export class SseParser {
           return out;
         }
         if (payload === '') {
-          this.droppedFrames += 1; // 空 data 帧：跳过，不当作错误
+          // 空 data 帧：跳过，不当作错误，但留下可观测记录
+          this.#drop('empty-data', { bytes: line.length });
           continue;
         }
         out.push(payload);

@@ -130,6 +130,40 @@ export const FALLBACK_QWENWORK_MODELS = [
  */
 let activeCatalog = FALLBACK_QWENWORK_MODELS;
 let catalogMeta = { source: 'fallback', fetchedAt: null, stale: false, error: null };
+let catalogFingerprint = fingerprintOf(FALLBACK_QWENWORK_MODELS);
+
+/**
+ * 目录内容指纹：只覆盖会被 `catalogForCard()` / `toPiModel()` 消费的字段。
+ * 刻意排除 fetchedAt / stale / source —— 元信息变化不代表模型清单变了，
+ * 不能因此触发宿主选择器重建。
+ *
+ * @param {Array<object>} entries
+ * @returns {string}
+ */
+export function fingerprintOf(entries) {
+  const rows = Array.isArray(entries) ? entries : [];
+  return JSON.stringify(
+    rows.map((entry) => [
+      entry?.key ?? entry?.id ?? null,
+      entry?.displayNameId ?? null,
+      entry?.shortName ?? null,
+      entry?.billingRate ?? null,
+      entry?.sortOrder ?? null,
+      entry?.contextWindow ?? null,
+      (Array.isArray(entry?.availableContextWindows)
+        ? entry.availableContextWindows.slice().sort((a, b) => a - b)
+        : []
+      ).join(','),
+      entry?.maxTokens ?? null,
+      entry?.supportsImages === true,
+      entry?.isReasoning === true,
+      entry?.isDefault === true,
+      entry?.isRecommended === true,
+      entry?.isNew === true,
+      entry?.promotionLabel ?? null,
+    ]),
+  );
+}
 
 /** 读当前生效目录（只读用途，调用方不得原地修改）。 */
 export function getActiveCatalog() {
@@ -150,7 +184,19 @@ export function getCatalogMeta() {
  */
 export function setActiveCatalog(entries, meta = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return false;
+  const nextFingerprint = fingerprintOf(entries);
+  if (nextFingerprint === catalogFingerprint) {
+    catalogMeta = {
+      ...catalogMeta,
+      source: 'upstream',
+      fetchedAt: meta.fetchedAt ?? new Date().toISOString(),
+      stale: false,
+      error: null,
+    };
+    return false;
+  }
   activeCatalog = entries;
+  catalogFingerprint = nextFingerprint;
   catalogMeta = {
     source: 'upstream',
     fetchedAt: meta.fetchedAt ?? new Date().toISOString(),
@@ -181,6 +227,7 @@ export function markCatalogStale(error) {
  */
 export function resetCatalog() {
   activeCatalog = FALLBACK_QWENWORK_MODELS;
+  catalogFingerprint = fingerprintOf(FALLBACK_QWENWORK_MODELS);
   catalogMeta = { source: 'fallback', fetchedAt: null, stale: false, error: null };
 }
 
@@ -382,9 +429,15 @@ export function catalogForCard() {
     // 卡片显示短名（倍率已单独成列），选择器则用带倍率的长名。
     name: model.shortName ?? model.id,
     description: describeModel(model),
-    rate: model.billingRate,
+    ...(Number.isFinite(model.billingRate) ? { rate: model.billingRate } : {}),
     // 被关掉的模型仍在列表里（卡片要能重新打开它），只标注状态。
     enabled: isModelEnabled(model),
+    capabilities: {
+      images: model.supportsImages === true,
+      contextWindow: model.contextWindow ?? null,
+      maxTokens: model.maxTokens ?? null,
+      reasoning: model.isReasoning === true,
+    },
     ...(model.id === effective ? { isDefault: true } : {}),
     ...(model.isRecommended === true ? { isRecommended: true } : {}),
     ...(model.isNew === true ? { isNew: true } : {}),

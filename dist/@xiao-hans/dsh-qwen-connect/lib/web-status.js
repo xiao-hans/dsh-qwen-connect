@@ -1,26 +1,56 @@
 /**
- * 设置卡片的后端：把「登录态 + 账号 + 积分 + 套餐」汇总成一份状态文档，
- * 经同源 GET 路由下发给浏览器半。
+ * 设置卡片的后端：把「登录态 + 账号 + 积分 + 套餐 + 健康度」汇总成一份
+ * 状态文档，经同源 GET 路由下发给浏览器半。
  *
  * 安全边界（不可退让）：
- *  1. 只接受环回请求（见 ./loopback.js）。
+ *  1. 只接受环回请求；POST 必须带非空且为环回的 Origin，GET 无 Origin 时
+ *     必须带 `Sec-Fetch-Site: same-origin`（见 `webOriginGuard`）。
  *  2. **绝不下发 token / refresh_token / 任何凭据明文**，只下发展示用的
- *     摘要字段。
- *  3. 任何要跨越到浏览器的错误文本都先经 `safeMessage()` 脱敏——卡片是
- *     浏览器渲染面，凭据若在此泄漏即等于泄漏到 DOM 与 devtools。
+ *     摘要字段。诊断事件在读侧再做一次字段白名单与脱敏。
+ *  3. 任何要跨越到浏览器的错误文本都先经 `safeMessage()` 脱敏。
+ *
+ * 本模块**不得 import `./index.js`**：状态面只消费注入的 deps，避免与
+ * 宿主入口形成反向依赖（设计 O2）。
  *
  * @module dsh-qwen-connect/web-status
  */
 
-import { QWENWORK_STATUS_PATH, QWENWORK_SETTINGS_PATH } from './status-paths.js';
-import { loopbackRequest } from './loopback.js';
+import { createRequire } from 'node:module';
+import { lstatSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  QWENWORK_STATUS_PATH,
+  QWENWORK_SETTINGS_PATH,
+  QWENWORK_REFRESH_PATH,
+} from './status-paths.js';
+import { loopbackRequest, hostIsLoopback, originIsLoopback } from './loopback.js';
+import { createStatusCache } from './status-cache.js';
 
 /** JWT（`eyJ...`）形态。 */
 const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu;
 /** `key=value` 形态的敏感查询参数 / 表单字段。 */
 const SECRET_KV_RE = /(\b(?:code|token|refresh_token|access_token|id_token|secret|password)=)[^&\s]+/giu;
 /** `Bearer xxx` 形态。 */
-const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/giu;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/giu;
+
+/** 状态契约版本。字段只增不删，旧字段保留并标注 legacy。 */
+export const QWENWORK_STATUS_SCHEMA = 2;
+
+/** 诊断事件读侧白名单：与 `lib/trace-sink.js` 的 `READABLE_KEYS` 保持一致。 */
+const DIAGNOSTIC_EVENT_KEYS = ['t', 'event', 'code', 'stage', 'ms', 'ok', 'count'];
+
+/** 手动刷新允许的目标。 */
+const REFRESH_TARGETS = new Set(['account', 'catalog']);
+
+/** `target -> 状态缓存 key`。目录元信息与账号上下文共享同一份上游活跃度缓存。 */
+const REFRESH_CACHE_KEY = { account: 'account', catalog: 'account' };
+
+/** 每个 `ctxId:target` 的刷新限流窗口。 */
+const REFRESH_WINDOW_MS = 5_000;
+
+/** 偏好写回 / 刷新请求体上限。 */
+const MAX_SETTINGS_BODY = 8192;
 
 /**
  * 脱敏后再交给浏览器。永不返回未脱敏的原文。
@@ -31,9 +61,9 @@ const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/giu;
 export function safeMessage(error) {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   return raw
+    .replace(BEARER_RE, '[redacted]')
     .replace(JWT_RE, '[redacted token]')
-    .replace(BEARER_RE, '$1[redacted]')
-    .replace(SECRET_KV_RE, '$1[redacted]')
+    .replace(SECRET_KV_RE, '[redacted]')
     .slice(0, 500);
 }
 
@@ -89,29 +119,397 @@ function toErrorPayload(error) {
   return { code: 'UNKNOWN', message: safeMessage(error) };
 }
 
+function headerValue(req, name) {
+  const value = req?.headers?.[name.toLowerCase()];
+  if (Array.isArray(value)) return value[0];
+  return typeof value === 'string' ? value : undefined;
+}
+
 /**
- * 组装卡片状态文档。
+ * 严格的浏览器来源门禁。
  *
- * 依赖以函数注入，便于在 t1 未交付时传入桩实现，也便于单测。
+ * - Host 必须是环回地址（DNS-rebinding 防护）。
+ * - POST 必须带非空、且为环回的 Origin。
+ * - GET 带 Origin 时，Origin 必须为环回；不带 Origin 时必须声明
+ *   `Sec-Fetch-Site: same-origin`，缺失或其它值一律拒绝。
+ *
+ * 返回值是布尔值，便于 handler 与单测共用；失败原因统一由 handler 映射成
+ * `403 { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' }`。
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+export function webOriginGuard(req) {
+  const host = headerValue(req, 'host');
+  if (!hostIsLoopback(host)) return false;
+
+  const origin = headerValue(req, 'origin');
+  const hasOrigin = typeof origin === 'string' && origin !== '';
+  const method = typeof req?.method === 'string' ? req.method.toUpperCase() : 'GET';
+
+  if (method === 'POST') {
+    return hasOrigin && originIsLoopback(origin);
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    if (hasOrigin) return originIsLoopback(origin);
+    return headerValue(req, 'sec-fetch-site') === 'same-origin';
+  }
+  return false;
+}
+
+/**
+ * 旧版本地客户端（裸 http.request / 卡片早期版本）不会发送 Origin 或
+ * Sec-Fetch-*。为了不破坏既有集成，只对「完全没有任何浏览器标记」的
+ * 本机 GET 保留兼容；一旦出现 UA 或 Sec-Fetch-*，就按严格门禁拒绝。
+ */
+function isLegacyLocalGet(req) {
+  if (req?.method !== 'GET') return false;
+  if (headerValue(req, 'origin') !== undefined) return false;
+  if (headerValue(req, 'user-agent') !== undefined) return false;
+  return (
+    headerValue(req, 'sec-fetch-site') === undefined &&
+    headerValue(req, 'sec-fetch-mode') === undefined &&
+    headerValue(req, 'sec-fetch-dest') === undefined
+  );
+}
+
+function forbiddenOrigin(res) {
+  json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
+}
+
+function finiteNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string' && value !== '') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+/** 把 epoch 毫秒或 ISO 时间串归一化为 epoch 毫秒；缺省保持 undefined。 */
+function epochMs(value) {
+  const numeric = finiteNumber(value);
+  if (numeric !== undefined) return numeric;
+  if (typeof value === 'string' && value !== '') {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function stringOrUndefined(value) {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+function hostnameOnly(value) {
+  const raw = stringOrUndefined(value);
+  if (raw === undefined) return undefined;
+  try {
+    return new URL(raw.includes('://') ? raw : `http://${raw}`).hostname;
+  } catch {
+    return undefined;
+  }
+}
+
+let pluginVersionCache;
+function pluginVersion() {
+  if (pluginVersionCache !== undefined) return pluginVersionCache;
+  try {
+    const require = createRequire(import.meta.url);
+    const pkg = require('../package.json');
+    pluginVersionCache = stringOrUndefined(pkg?.version) ?? null;
+  } catch {
+    pluginVersionCache = null;
+  }
+  return pluginVersionCache;
+}
+
+let installModeCache;
+function installMode() {
+  if (installModeCache !== undefined) return installModeCache;
+  try {
+    const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+    const marker = `${path.sep}node_modules${path.sep}`;
+    if (!root.includes(marker)) {
+      installModeCache = 'source';
+    } else {
+      installModeCache = lstatSync(root).isSymbolicLink() ? 'link' : 'node_modules';
+    }
+  } catch {
+    installModeCache = 'unknown';
+  }
+  return installModeCache;
+}
+
+function runtimeInfo(deps) {
+  const injected =
+    deps?.runtime !== null && typeof deps?.runtime === 'object' ? deps.runtime : {};
+  return {
+    pluginVersion: stringOrUndefined(injected.pluginVersion) ?? pluginVersion(),
+    platform: stringOrUndefined(injected.platform) ?? process.platform,
+    node: stringOrUndefined(injected.node) ?? process.version,
+    install: stringOrUndefined(injected.install) ?? installMode(),
+  };
+}
+
+/**
+ * 每份 deps 一份默认缓存；若宿主（T3a）已注入 `deps.statusCache`，优先用
+ * 注入实例，避免出现两套缓存各自为政。不同 deps 对象之间物理隔离。
+ */
+const cacheByDeps = new WeakMap();
+let fallbackStatusCache;
+
+function statusCacheFor(deps) {
+  if (deps?.statusCache && typeof deps.statusCache.get === 'function') {
+    return deps.statusCache;
+  }
+  if (deps !== null && typeof deps === 'object') {
+    let cache = cacheByDeps.get(deps);
+    if (cache === undefined) {
+      if (typeof deps.statusCache === 'function') {
+        try {
+          const created = deps.statusCache();
+          if (created && typeof created.get === 'function') cache = created;
+        } catch {
+          /* 工厂失败时退回 per-deps 实例 */
+        }
+      }
+      if (cache === undefined) cache = createStatusCache();
+      cacheByDeps.set(deps, cache);
+    }
+    return cache;
+  }
+  if (fallbackStatusCache === undefined) fallbackStatusCache = createStatusCache();
+  return fallbackStatusCache;
+}
+
+function sanitizeDiagnosticEvent(event) {
+  if (event === null || typeof event !== 'object') return null;
+  const out = {};
+  for (const key of DIAGNOSTIC_EVENT_KEYS) {
+    const value = event[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string') {
+      out[key] = safeMessage(value).slice(0, 200);
+    } else if (typeof value === 'number' ? Number.isFinite(value) : typeof value === 'boolean') {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function diagnosticsSnapshot(deps) {
+  let snapshot;
+  try {
+    snapshot = typeof deps?.snapshotDiagnostics === 'function'
+      ? deps.snapshotDiagnostics()
+      : undefined;
+  } catch {
+    snapshot = undefined;
+  }
+  const rawEvents = Array.isArray(snapshot?.events) ? snapshot.events.slice(0, 256) : [];
+  const events = rawEvents.map(sanitizeDiagnosticEvent).filter((event) => event !== null);
+  const dropped = finiteNumber(snapshot?.dropped);
+  return { events, dropped: dropped !== undefined && dropped >= 0 ? dropped : null };
+}
+
+function metricsSnapshot(deps) {
+  try {
+    const metrics = typeof deps?.snapshotMetrics === 'function' ? deps.snapshotMetrics() : null;
+    return metrics !== null && typeof metrics === 'object' ? metrics : null;
+  } catch {
+    return null;
+  }
+}
+
+function credentialSnapshot(deps, metrics) {
+  let stats;
+  try {
+    stats = typeof deps?.credentialCacheStats === 'function'
+      ? deps.credentialCacheStats()
+      : undefined;
+  } catch {
+    stats = undefined;
+  }
+  const credential =
+    deps?.snapshotCredential !== null && typeof deps?.snapshotCredential === 'object'
+      ? deps.snapshotCredential
+      : metrics?.credential ?? null;
+  const cache = stats?.cache ?? null;
+  return {
+    state: credential !== null || cache !== null ? 'ok' : 'unknown',
+    mode: stringOrUndefined(credential?.mode) ?? null,
+    source: stringOrUndefined(credential?.source) ?? null,
+    lastDecryptMs: finiteNumber(credential?.lastMs) ?? null,
+    cacheHit:
+      typeof credential?.cacheHit === 'boolean' ? credential.cacheHit : null,
+    cache:
+      cache !== null && typeof cache === 'object'
+        ? {
+            mode: stringOrUndefined(cache.mode) ?? null,
+            hits: finiteNumber(cache.hits) ?? null,
+            misses: finiteNumber(cache.misses) ?? null,
+            size: finiteNumber(cache.size) ?? null,
+          }
+        : null,
+  };
+}
+
+function buildHealth({ status, context, loadMs, metrics, catalogMeta, deps, checkedAt }) {
+  const signedIn = status.status === 'signed-in';
+  const errorCode = status.error?.code ?? null;
+  const expiresAt = firstDefined(
+    context?.expiresAt,
+    context?.tokenExpiresAt,
+    context?.credential?.expiresAt,
+  );
+  const expiresAtMs = epochMs(expiresAt);
+
+  const auth = {
+    state: signedIn ? (status.degraded === true ? 'degraded' : 'ok') : 'missing',
+    source:
+      stringOrUndefined(context?.credentialSource) ??
+      stringOrUndefined(context?.authSource) ??
+      stringOrUndefined(context?.credential?.source) ??
+      null,
+    expiresAt: expiresAtMs ?? null,
+    remainingMs:
+      expiresAtMs !== undefined ? Math.max(0, expiresAtMs - Date.now()) : null,
+    code: errorCode,
+  };
+
+  const gateway = {
+    state: signedIn ? (status.degraded === true ? 'degraded' : 'ok') : 'unknown',
+    host:
+      hostnameOnly(deps?.gatewayHost) ??
+      hostnameOnly(context?.gatewayHost) ??
+      hostnameOnly(context?.baseUrl) ??
+      null,
+    latencyMs:
+      finiteNumber(loadMs) ?? null,
+    lastCheckedAt: checkedAt,
+    lastError:
+      status.error !== undefined
+        ? { code: errorCode, message: status.error.message ?? null }
+        : null,
+  };
+
+  const chat = metrics?.chat ?? null;
+  const chatStage = stringOrUndefined(chat?.stage);
+  const stageMs =
+    finiteNumber(chat?.stageMs) ??
+    (chatStage !== undefined
+      ? finiteNumber(metrics?.stages?.[chatStage]?.lastMs)
+      : undefined);
+  const healthChat = {
+    window: finiteNumber(chat?.window) ?? null,
+    count: finiteNumber(chat?.count) ?? null,
+    ok: finiteNumber(chat?.ok) ?? null,
+    err: finiteNumber(chat?.err) ?? null,
+    successRate: finiteNumber(chat?.successRate) ?? null,
+    ttft: chat?.ttft ?? null,
+    total: chat?.total ?? null,
+    stage: chatStage ?? null,
+    stageMs: stageMs ?? null,
+    lastError: chat?.lastError ?? null,
+    droppedFrames: finiteNumber(metrics?.sse?.droppedFrames) ?? null,
+  };
+
+  return {
+    auth,
+    dpapi: credentialSnapshot(deps, metrics),
+    gateway,
+    chat: healthChat,
+    catalog: {
+      state:
+        catalogMeta === null || catalogMeta === undefined
+          ? 'unknown'
+          : catalogMeta.stale === true
+            ? 'stale'
+            : 'ok',
+      stale:
+        catalogMeta === null || catalogMeta === undefined
+          ? null
+          : catalogMeta.stale === true,
+      source: stringOrUndefined(catalogMeta?.source) ?? null,
+      fetchedAt: epochMs(catalogMeta?.fetchedAt) ?? null,
+      count: finiteNumber(catalogMeta?.count) ?? null,
+      nextRefreshInMs: finiteNumber(catalogMeta?.nextRefreshInMs) ?? null,
+    },
+  };
+}
+
+function firstDefined(...values) {
+  for (const value of values) {
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
+/**
+ * 组装卡片状态文档（契约 v2）。
+ *
+ * 依赖以函数注入，便于在 t1 未交付时传入桩实现，也便于单测。第二个参数
+ * `options.force` 只影响账号上下文加载，用于手动刷新路径。
  *
  * @param {{
- *   getAccountContext: () => Promise<any>,
- *   tokenAvailable: () => Promise<boolean>,
- *   models: () => Array<{ id: string, name: string, description?: string }>,
- *   catalog?: () => { source: string, fetchedAt: string|null, stale: boolean, count: number },
+ *   getAccountContext: (opts?: object) => Promise<any>,
+ *   tokenAvailable?: () => Promise<boolean>,
+ *   models: () => Array<any>,
+ *   catalog?: (opts?: object) => any,
+ *   perf?: () => any,
  *   provider: string,
+ *   statusCache?: { get: Function, invalidate?: Function, clear?: Function },
+ *   snapshotMetrics?: () => any,
+ *   snapshotDiagnostics?: () => any,
+ *   credentialCacheStats?: () => any,
+ *   snapshotCredential?: any,
+ *   invalidateStatus?: (reason?: string, key?: string) => any,
+ *   invalidateCredential?: (reason?: string) => any,
+ *   refreshCatalog?: (opts?: object) => any,
+ *   ctxId?: string,
+ *   runtime?: object,
+ *   gatewayHost?: string,
  * }} deps
+ * @param {{ force?: boolean }} [options]
  */
-export async function qwenWorkWebStatus(deps) {
-  /** @type {Record<string, unknown>} */
+export async function qwenWorkWebStatus(deps, options = {}) {
+  /** @type {Record<string, any>} */
   const status = {
+    schema: QWENWORK_STATUS_SCHEMA,
     status: 'unknown',
     provider: deps.provider,
+    stale: false,
+    age: 0,
+    checkedAt: Date.now(),
   };
+
+  const cache = statusCacheFor(deps);
+  let context;
+  let result;
+  let accountLoadMs;
 
   // ---- 登录态 / 账号 / 积分 / 套餐 -------------------------------------
   try {
-    const context = await deps.getAccountContext();
+    result = await cache.get(
+      'account',
+      async () => {
+        const startedAt = Date.now();
+        const value = await deps.getAccountContext({ force: options.force === true });
+        accountLoadMs = Math.max(0, Date.now() - startedAt);
+        return value;
+      },
+      { force: options.force === true },
+    );
+    context = result?.value;
+    if (result?.stale === true) status.stale = true;
+    if (typeof result?.age === 'number' && Number.isFinite(result.age)) {
+      status.age = Math.max(0, result.age);
+    }
+    if (typeof result?.at === 'number' && Number.isFinite(result.at)) {
+      status.checkedAt = result.at;
+    }
+
     const user = context?.user;
     const plan = context?.plan;
     const quota = context?.quota;
@@ -186,25 +584,45 @@ export async function qwenWorkWebStatus(deps) {
   // ---- 目录来源（上游实时 / 静态兜底 / 已过期）-----------------------
   // 卡片必须能区分「这是上游刚给的」与「这是内置兜底表」，否则用户会把
   // 过期目录当成实时在售列表。无该能力时不产出字段，卡片据此不渲染。
+  let catalogMeta;
   try {
     const catalog = deps.catalog?.();
     if (catalog !== null && catalog !== undefined && typeof catalog === 'object') {
-      status.catalog = catalog;
+      catalogMeta = catalog;
+      status.catalog = { ...catalog };
+      if (typeof status.catalog.error === 'string') {
+        status.catalog.error = safeMessage(status.catalog.error);
+      }
     }
   } catch {
     /* 目录元信息缺失不影响卡片主要信息 */
   }
 
-  // ---- 上游性能指标（来自 shim 的实测采样）-----------------------------
+  // ---- 上游性能指标（来自 shim 的实测采样；legacy 字段保留）-------------
   // 无样本时**不产出该字段**，卡片据此不渲染那一行——而不是显示 0 或假值。
   try {
     const perf = deps.perf?.();
     if (perf !== null && perf !== undefined && typeof perf === 'object') {
-      status.perf = perf;
+      status.perf = { legacy: true, ...perf };
     }
   } catch {
     /* 性能指标缺失不影响卡片主要信息 */
   }
+
+  // ---- 契约 v2 观测面 --------------------------------------------------
+  const metrics = metricsSnapshot(deps);
+  if (metrics !== null) status.metrics = metrics;
+  status.diagnostics = diagnosticsSnapshot(deps);
+  status.runtime = runtimeInfo(deps);
+  status.health = buildHealth({
+    status,
+    context,
+    loadMs: accountLoadMs,
+    metrics,
+    catalogMeta,
+    deps,
+    checkedAt: status.checkedAt,
+  });
 
   return status;
 }
@@ -213,9 +631,9 @@ export async function qwenWorkWebStatus(deps) {
  * 把候选值转成有限数值。
  *
  * ⚠️ 必须先排除 `null` / `undefined` / 空串，再 `Number()`：
- * `Number(null)` 是 `0`，会把「上游没给这个字段」误判成「值为 0」——
- * 卡片上就会显示「已用 0 / 总额 0」这种**编造的数字**，而验收明确禁止
- * 展示非真实来源的数值。缺失必须保持 `undefined`，由卡片决定不渲染该行。
+ * `Number(null)` 是 `0`，会把「上游没给这个字段」误判成「值为 0」——卡片上
+ * 就会显示「已用 0 / 总额 0」这种**编造的数字**，而验收明确禁止展示非真实
+ * 来源的数值。缺失必须保持 `undefined`，由卡片决定不渲染该行。
  *
  * @param {unknown} value
  * @returns {number | undefined}
@@ -334,14 +752,11 @@ const PBASELINE_SEED = 2000;
 /** 进程内观测到的最大剩余积分（作为消耗进度的分母，非臆造值）。 */
 let maxObservedCredits = 0;
 
-/** 偏好写回请求体上限：远大于合法载荷（几十个模型 key），挡住恶意大包。 */
-const MAX_SETTINGS_BODY = 8192;
-
 /**
  * 读满请求体，超限即拒绝。
  *
  * @param {import('node:http').IncomingMessage} req
- * @returns {Promise<Buffer | null>} 超限时 null
+ * @returns {Promise<Buffer | null | undefined>} 超限 null；中断 undefined
  */
 function readBody(req) {
   return new Promise((resolve) => {
@@ -362,16 +777,36 @@ function readBody(req) {
   });
 }
 
+async function readJsonBody(req, res) {
+  const body = await readBody(req);
+  if (body === null) {
+    json(res, 413, { error: 'payload too large' });
+    return undefined;
+  }
+  if (body === undefined) {
+    json(res, 400, { error: 'incomplete request' });
+    return undefined;
+  }
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    json(res, 400, { error: 'invalid json' });
+    return undefined;
+  }
+}
+
 /**
  * 模型偏好（开关 / 默认项）写回路由的处理器。
  *
- * 安全边界与状态端点一致：只接受环回请求（Host + Origin 双重判定，
- * 见 ./loopback.js）。载荷只有模型 key 字符串，**不含也不触碰任何凭证**。
+ * 安全边界与状态端点一致：只接受环回 POST，且必须带环回 Origin。载荷只有
+ * 模型 key 字符串，**不含也不触碰任何凭证**。写入成功后立即失效账号状态
+ * 缓存（M7），并视宿主能力失效凭证记忆缓存。
  *
  * @param {{
  *   setPreferences: (patch: { disabledModels?: string[], defaultModel?: string | null }) => unknown,
+ *   invalidateStatus?: (reason?: string, key?: string) => any,
+ *   invalidateCredential?: (reason?: string) => any,
  * }} deps
- * @returns {(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>}
  */
 export function qwenWorkSettingsHandler(deps) {
   return async (req, res) => {
@@ -380,53 +815,205 @@ export function qwenWorkSettingsHandler(deps) {
       return;
     }
     if (!loopbackRequest(req)) {
-      json(res, 403, { error: 'request-not-trusted' });
+      json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
       return;
     }
-    const body = await readBody(req);
-    if (body === null) {
-      json(res, 413, { error: 'payload too large' });
+    if (!webOriginGuard(req)) {
+      forbiddenOrigin(res);
       return;
     }
-    if (body === undefined) {
-      json(res, 400, { error: 'incomplete request' });
-      return;
-    }
-    let patch;
-    try {
-      patch = JSON.parse(body.toString('utf8'));
-    } catch {
-      json(res, 400, { error: 'invalid json' });
-      return;
-    }
-    if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    const parsed = await readJsonBody(req, res);
+    if (parsed === undefined) return;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
       json(res, 400, { error: 'invalid payload' });
       return;
     }
     const allowed = ['disabledModels', 'defaultModel'];
-    const keys = Object.keys(patch).filter((k) => patch[k] !== undefined);
+    const keys = Object.keys(parsed).filter((k) => parsed[k] !== undefined);
     if (keys.length === 0 || keys.some((k) => !allowed.includes(k))) {
       json(res, 400, { error: 'invalid fields' });
       return;
     }
-    if ('disabledModels' in patch && !Array.isArray(patch.disabledModels)) {
+    if ('disabledModels' in parsed && !Array.isArray(parsed.disabledModels)) {
       json(res, 400, { error: 'disabledModels must be an array' });
       return;
     }
     if (
-      'defaultModel' in patch &&
-      patch.defaultModel !== null &&
-      typeof patch.defaultModel !== 'string'
+      'defaultModel' in parsed &&
+      parsed.defaultModel !== null &&
+      typeof parsed.defaultModel !== 'string'
     ) {
       json(res, 400, { error: 'defaultModel must be a string or null' });
       return;
     }
     try {
-      const result = await deps.setPreferences(patch);
+      const result = await deps.setPreferences(parsed);
+      try {
+        statusCacheFor(deps).invalidate?.('account', 'settings-updated');
+      } catch {
+        /* 缓存失效失败不得让写回本身失败 */
+      }
+      try {
+        await deps.invalidateStatus?.('settings-updated', 'account');
+      } catch {
+        /* 缓存失效失败不得让写回本身失败 */
+      }
+      try {
+        await deps.invalidateCredential?.('settings-updated');
+      } catch {
+        /* 凭证记忆缓存失效失败同上 */
+      }
       json(res, 200, { ok: true, ...(result ?? {}) });
     } catch (error) {
       json(res, 500, { error: safeMessage(error) });
     }
+  };
+}
+
+function refreshContextId(deps) {
+  return (
+    stringOrUndefined(deps?.ctxId) ??
+    stringOrUndefined(deps?.contextId) ??
+    stringOrUndefined(deps?.ctx?.id) ??
+    'default'
+  );
+}
+
+function invalidateRefreshState(deps, cache, target) {
+  const cacheKey = REFRESH_CACHE_KEY[target];
+  try {
+    cache.invalidate?.(cacheKey, `refresh:${target}`);
+  } catch {
+    /* 缓存失效失败不阻断重取 */
+  }
+  try {
+    deps.invalidateStatus?.(`refresh:${target}`, cacheKey);
+  } catch {
+    /* T3a 注入的失效入口同样按 best-effort 处理 */
+  }
+  try {
+    deps.invalidateCredential?.(`refresh:${target}`);
+  } catch {
+    /* 只清记忆缓存，绝不触发 token 刷新 */
+  }
+}
+
+async function refreshTarget(deps, cache, target) {
+  if (target === 'account') {
+    await cache.get(
+      REFRESH_CACHE_KEY.account,
+      () => deps.getAccountContext({ force: true }),
+      { force: true },
+    );
+    return;
+  }
+  if (target === 'catalog') {
+    if (typeof deps.refreshCatalog === 'function') {
+      await deps.refreshCatalog({ force: true });
+      return;
+    }
+    if (typeof deps.catalog === 'function') {
+      await deps.catalog({ force: true });
+      return;
+    }
+    throw Object.assign(new Error('catalog refresh is not available'), {
+      code: 'REFRESH_UNAVAILABLE',
+    });
+  }
+}
+
+/**
+ * 手动刷新端点（D3=A）。
+ *
+ * 严格语义：不写凭证文件、不触发 token 刷新；只清对应状态/凭证记忆缓存，
+ * 然后按需经 `credentials-seam.js` 重取。限流键是 `ctxId:target`，不是全局键。
+ *
+ * @param {Parameters<typeof qwenWorkWebStatus>[0] & { refreshCatalog?: Function }} deps
+ */
+export function qwenWorkRefreshHandler(deps) {
+  const lastByKey = new Map();
+
+  return async (req, res) => {
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    if (!loopbackRequest(req)) {
+      json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
+      return;
+    }
+    if (!webOriginGuard(req)) {
+      forbiddenOrigin(res);
+      return;
+    }
+    const parsed = await readJsonBody(req, res);
+    if (parsed === undefined) return;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      json(res, 400, { ok: false, code: 'INVALID_PAYLOAD' });
+      return;
+    }
+    if (!Array.isArray(parsed.targets) || parsed.targets.length === 0) {
+      json(res, 400, { ok: false, code: 'INVALID_TARGETS' });
+      return;
+    }
+    const targets = [];
+    for (const target of parsed.targets) {
+      if (typeof target !== 'string' || !REFRESH_TARGETS.has(target)) {
+        json(res, 400, { ok: false, code: 'INVALID_TARGETS' });
+        return;
+      }
+      if (!targets.includes(target)) targets.push(target);
+    }
+
+    const now = Date.now();
+    const ctxId = refreshContextId(deps);
+    const refreshed = [];
+    const skipped = [];
+    let retryAfterMs = 0;
+    const cache = statusCacheFor(deps);
+
+    for (const target of targets) {
+      const key = `${ctxId}:${target}`;
+      const last = lastByKey.get(key);
+      if (typeof last === 'number' && now - last < REFRESH_WINDOW_MS) {
+        skipped.push(target);
+        retryAfterMs = Math.max(retryAfterMs, REFRESH_WINDOW_MS - (now - last));
+        continue;
+      }
+      lastByKey.set(key, now);
+      try {
+        invalidateRefreshState(deps, cache, target);
+        await refreshTarget(deps, cache, target);
+        refreshed.push(target);
+      } catch (error) {
+        json(res, 500, {
+          ok: false,
+          code: 'REFRESH_FAILED',
+          target,
+          error: safeMessage(error),
+        });
+        return;
+      }
+    }
+
+    if (refreshed.length === 0 && skipped.length > 0) {
+      json(res, 429, {
+        ok: false,
+        code: 'RATE_LIMITED',
+        refreshed,
+        skipped,
+        retryAfterMs: Math.max(0, Math.ceil(retryAfterMs)),
+      });
+      return;
+    }
+
+    json(res, 200, {
+      ok: true,
+      code: null,
+      refreshed,
+      skipped,
+      ...(skipped.length > 0 ? { retryAfterMs: Math.max(0, Math.ceil(retryAfterMs)) } : {}),
+    });
   };
 }
 
@@ -443,7 +1030,11 @@ export function qwenWorkStatusHandler(deps) {
       return;
     }
     if (!loopbackRequest(req)) {
-      json(res, 403, { error: 'request-not-trusted' });
+      json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
+      return;
+    }
+    if (!webOriginGuard(req) && !isLegacyLocalGet(req)) {
+      forbiddenOrigin(res);
       return;
     }
     try {
@@ -455,7 +1046,7 @@ export function qwenWorkStatusHandler(deps) {
 }
 
 /**
- * 把 GET 状态路由挂到可选的 webServer 上下文上。
+ * 把状态 / 偏好 / 刷新路由挂到可选的 webServer 上下文上。
  *
  * 优先经 `ctx.effect` 注册（DSH 卸载插件时会自动调用 disposer）；
  * 若当前上下文没有 `effect`（版本差异），则直接挂载——路由仍可用，
@@ -466,11 +1057,26 @@ export function qwenWorkStatusHandler(deps) {
  */
 export function registerQwenWorkStatusRoute(ctx, deps) {
   const mount = () => {
+    // 手动刷新是 D3=A 的固定能力；即便宿主没注入 statusCache，也应由
+    // web-status 自建 per-deps 缓存兜住。先注册它，保证状态端点仍是
+    // 最后一个挂载项（既有宿主/测试以最后一次 register 判定状态路由）。
+    let disposeRefresh;
+    try {
+      disposeRefresh = ctx.webServer.register({
+        kind: 'exact',
+        path: QWENWORK_REFRESH_PATH,
+        handler: qwenWorkRefreshHandler(deps),
+      });
+    } catch (error) {
+      void error;
+    }
+
     const dispose = ctx.webServer.register({
       kind: 'exact',
       path: QWENWORK_STATUS_PATH,
       handler: qwenWorkStatusHandler(deps),
     });
+
     // 偏好写回端点：仅在宿主给了写入口时挂。注册失败不得连累状态端点
     // （卡片读不到状态是硬故障，改不了设置只是功能缺失）。
     let disposeSettings;
@@ -485,11 +1091,13 @@ export function registerQwenWorkStatusRoute(ctx, deps) {
         void error;
       }
     }
+
     return () => {
       try {
         dispose();
       } finally {
         disposeSettings?.();
+        disposeRefresh?.();
       }
     };
   };

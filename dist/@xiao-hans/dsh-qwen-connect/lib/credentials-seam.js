@@ -50,6 +50,49 @@ let impl = null;
 let loadNote = '';
 
 /**
+ * 凭据热路径的单例（per 进程；loader/cache 自身不持有跨 ctx 的语义状态）。
+ *
+ * 回滚开关（§3.5）：
+ *   - `QWEN_CONNECT_CRED_CACHE=0` → 关闭记忆化，每请求重新解密（worker 仍可用）
+ *   - `QWEN_CONNECT_CRED_INLINE=1` → 禁用 worker，强制同步 inline
+ *
+ * 两者都在**首次调用时**读取，避免模块加载期依赖环境。
+ */
+let credentialCache = null;
+let credentialLoader = null;
+/** 首次初始化 Promise；失败后置回 null 以便下次重试。 */
+let credentialInit = null;
+
+/**
+ * 惰性加载热路径模块（与 `loadImplementation()` 同样的理由：接缝必须能在
+ * 只复制 seam + errors.js 的隔离目录里被 import，见 tools/seam-failure-check.mjs）。
+ * 加载失败时返回 null，调用方退回「无缓存直连」的老行为。
+ */
+async function ensureCredentialCache() {
+  if (credentialCache !== null) return credentialCache;
+  if (credentialInit === null) {
+    credentialInit = (async () => {
+      const [{ createCredentialCache }, { createCredentialLoader }] = await Promise.all([
+        import('./credential-cache.js'),
+        import('./credential-loader.js'),
+      ]);
+      const inline = process.env.QWEN_CONNECT_CRED_INLINE === '1';
+      const cacheEnabled = process.env.QWEN_CONNECT_CRED_CACHE !== '0';
+      credentialLoader = createCredentialLoader({ enabled: !inline });
+      credentialCache = createCredentialCache({
+        load: (opts) => credentialLoader.load(opts),
+        enabled: cacheEnabled,
+      });
+      return credentialCache;
+    })().catch(() => {
+      credentialInit = null;
+      return null;
+    });
+  }
+  return credentialInit;
+}
+
+/**
  * 按候选顺序尝试 import，返回第一个成功的模块。
  *
  * ⚠️ 错误诊断的关键细节：不能只保留**最后一个**失败。
@@ -209,7 +252,28 @@ export async function getValidCredential(opts) {
   if (loaded === null || typeof loaded.auth?.getValidToken !== 'function') {
     throw notWired('getValidCredential()');
   }
-  const raw = await loaded.auth.getValidToken(opts);
+
+  const options = opts ?? {};
+  // 调用方自带凭据时完全不碰缓存（保持既有 API 语义）。
+  const explicit = typeof options === 'object' && options !== null ? options.credentials : undefined;
+  const cache = explicit === undefined ? await ensureCredentialCache() : null;
+  const credentials = explicit ?? (cache === null ? undefined : await cache.get(options));
+
+  // onRefresh → cache.put 显式接线：刚刷新得到的凭据立刻成为缓存真源，
+  // 而不是等文件指纹变化（§3.1.2）。
+  const userOnRefresh = options.onRefresh;
+  const onRefresh = (next, refreshed) => {
+    if (cache !== null) {
+      try {
+        cache.put(next, options);
+      } catch {
+        /* 回写失败不影响本次请求 */
+      }
+    }
+    if (typeof userOnRefresh === 'function') userOnRefresh(next, refreshed);
+  };
+
+  const raw = await loaded.auth.getValidToken({ ...options, credentials, onRefresh });
 
   // 兼容两种形态：t1 现返回 `{ token, credentials, refreshed }`；
   // 若未来退化为纯字符串，则退回磁盘读取（并保留 token 覆盖）。
@@ -223,6 +287,38 @@ export async function getValidCredential(opts) {
     throw notWired('loadCredentials()');
   }
   return { ...fallback(opts), token };
+}
+
+/**
+ * 401/403 等「值不可信」信号的失效入口（§3.1.2）。
+ *
+ * 只递增 generation 并丢弃缓存，不触发 token 刷新、不写凭证文件。
+ * 永不抛：调用点（chat-shim / web-status）可以放心地 fire-and-forget。
+ *
+ * @param {string} [reason]
+ * @returns {boolean} 是否真的执行了失效（缓存未初始化时返回 false）
+ */
+export function invalidateCredential(reason = 'unspecified') {
+  try {
+    if (credentialCache === null) return false;
+    credentialCache.invalidate(reason);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 热路径诊断快照（只含计数/模式，绝不含 token）。供 `/status` 使用。
+ */
+export function credentialCacheStats() {
+  try {
+    const cache = credentialCache === null ? null : credentialCache.stats();
+    const loader = credentialLoader === null ? null : credentialLoader.stats();
+    return { cache, loader };
+  } catch {
+    return { cache: null, loader: null };
+  }
 }
 
 /**
