@@ -916,16 +916,23 @@ function expectEqual(label, actual, expected) {
 const T = mod.__test;
 
 expectEqual('__test 出口齐全', Object.keys(T ?? {}).sort(), [
+  'CARD_CSS',
   'COMPOSER_CSS',
+  'ERROR_BAR_DEBOUNCE_MS',
+  'PHASES',
   'STATUS_DELAY_MS',
   'buildPreferencePayload',
   'createStatusStore',
+  'errorBarDelayMs',
   'filterModels',
   'formatAgeSeconds',
   'hasContractV2',
   'icon',
   'nextDelayMs',
   'normalizeSaveResult',
+  'phaseAnnouncement',
+  'phaseOf',
+  'postPreferences',
   'redact',
   'stateOf',
   'summaryOf',
@@ -1055,6 +1062,208 @@ expectEqual(
 );
 expectEqual('formatAgeSeconds：非有限值返回 null', T.formatAgeSeconds(undefined), null);
 expectEqual('formatAgeSeconds：毫秒取整秒', T.formatAgeSeconds(125000), 125);
+
+// ---------------------------------------------------------------------------
+// T6：状态机与交互质感（§4.11 用例 7 / 10 / 11 / 12 / 14）
+// ---------------------------------------------------------------------------
+console.log('\n--- T6：状态机与交互质感 ---');
+
+// 用例 7：搜索词与「全部」分段同时生效时只返回匹配项。
+expectEqual(
+  '用例 7：q=max + filter=all 只返回匹配项',
+  T.filterModels(catalog, { q: 'max', filter: 'all' }).map((m) => m.id),
+  ['qwen4-max'],
+);
+
+// 用例 10：提交的是完整 disabledModels 数组，不是增量。
+const preferenceCatalog = [
+  { id: 'pro', enabled: true },
+  { id: 'flash', enabled: false },
+  { id: 'qwen4-max', enabled: false },
+  { id: 'lite', enabled: true },
+];
+expectEqual(
+  '用例 10：输出完整 disabledModels 数组',
+  T.buildPreferencePayload(preferenceCatalog, { toggleId: 'lite', enabled: false }),
+  { disabledModels: ['flash', 'qwen4-max', 'lite'] },
+);
+expectEqual(
+  '用例 10：启用一项时只移除该项、其余停用项保留',
+  T.buildPreferencePayload(preferenceCatalog, { toggleId: 'flash', enabled: true }),
+  { disabledModels: ['qwen4-max'] },
+);
+
+// 用例 11：persisted:false → 结构化 NOT_PERSISTED；失败不产生本地状态变更。
+{
+  const localState = { models: [{ id: 'pro', enabled: true }] };
+  const snapshot = JSON.stringify(localState);
+  const calls = [];
+  const result = await T.postPreferences(
+    { disabledModels: ['pro'] },
+    {
+      fetchImpl: async (url, init) => {
+        calls.push({ url, body: init.body, method: init.method });
+        return { ok: true, json: async () => ({ persisted: false }) };
+      },
+    },
+  );
+  expectEqual('用例 11：persisted=false → NOT_PERSISTED', result, {
+    ok: false,
+    code: 'NOT_PERSISTED',
+  });
+  check('用例 11：失败结果不带 disabledModels（无乐观写入）', result.disabledModels === undefined);
+  check(
+    '用例 11：请求体就是完整载荷',
+    calls.length === 1 &&
+      calls[0].method === 'POST' &&
+      calls[0].url === '/plugins/dsh-qwen-connect/settings' &&
+      calls[0].body === '{"disabledModels":["pro"]}',
+    JSON.stringify(calls),
+  );
+  check('用例 11：调用后本地状态逐字节未变', JSON.stringify(localState) === snapshot);
+
+  const network = await T.postPreferences(
+    { disabledModels: [] },
+    {
+      fetchImpl: async () => {
+        throw new Error('offline');
+      },
+    },
+  );
+  expectEqual('用例 11：网络失败 → REQUEST_FAILED', network, {
+    ok: false,
+    code: 'REQUEST_FAILED',
+    message: 'offline',
+  });
+
+  const httpError = await T.postPreferences(
+    { disabledModels: [] },
+    { fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({ error: 'boom' }) }) },
+  );
+  expectEqual('用例 11：HTTP 失败 → REQUEST_FAILED', httpError, {
+    ok: false,
+    code: 'REQUEST_FAILED',
+    message: 'boom',
+  });
+}
+
+// 用例 12：整段 JSON 载荷里的 JWT 必须被打码，不能整段漏到浏览器。
+check(
+  '用例 12：JSON 载荷中的 JWT 被打码',
+  T.redact('{"k":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"}').includes('[redacted]'),
+);
+check('用例 12：省略号截断的 JWT 也被打码', T.redact('{"k":"eyJhbGciOi…"}').includes('[redacted]'));
+
+// 用例 14：CSS 微动画受 prefers-reduced-motion 约束。
+check(
+  '用例 14：COMPOSER_CSS 含 prefers-reduced-motion 媒体查询',
+  T.COMPOSER_CSS.includes('@media (prefers-reduced-motion: reduce)'),
+);
+check(
+  '用例 14：CARD_CSS 含 prefers-reduced-motion 媒体查询',
+  T.CARD_CSS.includes('@media (prefers-reduced-motion: reduce)'),
+);
+check('用例 14：卡片焦点环使用 :focus-visible', T.CARD_CSS.includes(':focus-visible'));
+
+// 用例 14：phase 六态穷尽且判定确定。
+expectEqual('用例 14：phase 六态', T.PHASES, [
+  'loading',
+  'ready',
+  'refreshing',
+  'saving',
+  'degraded',
+  'error',
+]);
+expectEqual('用例 14：无快照 → loading', T.phaseOf({ data: null, loading: false }, null), 'loading');
+expectEqual('用例 14：无快照 + 错误 → error', T.phaseOf({ data: null, error: 'HTTP 500' }, null), 'error');
+expectEqual(
+  '用例 14：有快照 + 不可用 → error',
+  T.phaseOf({ data: { status: 'unavailable' } }, { status: 'unavailable' }),
+  'error',
+);
+expectEqual(
+  '用例 14：保存中优先 → saving',
+  T.phaseOf({ data: v2Base }, v2Base, { saving: true }),
+  'saving',
+);
+expectEqual(
+  '用例 14：已有快照刷新 → refreshing',
+  T.phaseOf({ data: v2Base, loading: true }, v2Base),
+  'refreshing',
+);
+expectEqual(
+  '用例 14：stale → degraded',
+  T.phaseOf({ data: { ...v2Base, stale: true } }, { ...v2Base, stale: true }),
+  'degraded',
+);
+expectEqual('用例 14：正常 → ready', T.phaseOf({ data: v2Base }, v2Base), 'ready');
+expectEqual('用例 14：错误条硬错误立即', T.errorBarDelayMs('error'), 0);
+expectEqual('用例 14：错误条降级去抖 30s', T.errorBarDelayMs('degraded'), 30000);
+expectEqual('用例 14：就绪不显示错误条', T.errorBarDelayMs('ready'), null);
+expectEqual('用例 14：播报文案不返回 undefined', T.phaseAnnouncement('ready', t), '');
+
+// 用例 14：每个 phase 的 SSR 输出确定、含 aria 属性、无 undefined/NaN。
+function phaseRender(label, props, mustContain = []) {
+  try {
+    const html = server.renderToStaticMarkup(
+      react.createElement(Component, { t, initialOpen: true, ...props }),
+    );
+    const missing = mustContain.filter((needle) => !html.includes(needle));
+    const polluted = ['undefined', 'NaN'].filter((needle) => html.includes(needle));
+    if (missing.length > 0 || polluted.length > 0) {
+      console.log(`  ❌ ${label}: 缺少 ${JSON.stringify(missing)} 污染 ${JSON.stringify(polluted)}`);
+      failures++;
+      return html;
+    }
+    console.log(`  ✅ ${label}: ${html.length} 字节`);
+    return html;
+  } catch (error) {
+    console.log(`  ❌ ${label} 抛异常: ${error.message}`);
+    failures++;
+    return '';
+  }
+}
+
+phaseRender('用例 14：phase=ready SSR', { initialState: v2Base }, [
+  'data-phase="ready"',
+  'aria-busy="false"',
+  'aria-live="polite"',
+  'data-phase-live="ready"',
+]);
+phaseRender('用例 14：phase=loading SSR', {}, [
+  'data-phase="loading"',
+  'aria-busy="true"',
+  'data-skeleton="true"',
+  '正在加载千问办公状态',
+]);
+phaseRender('用例 14：phase=refreshing SSR', { initialState: v2Base, initialRefreshing: true }, [
+  'data-phase="refreshing"',
+  'aria-busy="true"',
+  'data-refreshing="true"',
+]);
+phaseRender('用例 14：phase=saving SSR', { initialState: v2Base, initialSaving: true }, [
+  'data-phase="saving"',
+  'aria-busy="true"',
+  '正在保存模型偏好',
+]);
+phaseRender(
+  '用例 14：phase=degraded SSR',
+  { initialState: { ...v2Base, stale: true }, initialErrorBar: true },
+  ['data-phase="degraded"', 'data-error-bar="degraded"', 'aria-busy="false"'],
+);
+phaseRender(
+  '用例 14：phase=error SSR',
+  { initialState: { status: 'unavailable', error: { message: 'HTTP 500' } } },
+  ['data-phase="error"', 'role="alert"', 'data-error-bar="error"', 'aria-busy="false"'],
+);
+phaseRender(
+  '用例 14：保存失败错误条可访问',
+  {
+    initialState: v2Base,
+    initialSaveError: '已生效，但未能写入磁盘（重启后可能丢失）',
+  },
+  ['data-error-bar="save"', 'role="alert"', 'aria-live="assertive"'],
+);
 
 // ---- statusStore：引用计数 / 零订阅者停表 / 并发去重 ----
 const flush = () => new Promise((resolve) => setImmediate(resolve));
