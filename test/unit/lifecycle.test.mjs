@@ -196,6 +196,54 @@ test('apply 生命周期：两次装配 + 卸载后监听归零、shim 只 close
   }
 });
 
+test('状态卡与 shim 共用同一份指标窗口', async (t) => {
+  const mod = await loadIndex(t);
+  if (mod === null) return;
+
+  resetCatalog();
+  resetModelPreferences();
+  /** 启动 shim 时实际收到的依赖；修复前这里拿不到 metrics。 */
+  let shimDeps = null;
+  mod.__setChatShimFactoryForTest(async (deps) => {
+    shimDeps = deps;
+    return {
+      baseUrl: 'http://127.0.0.1:9',
+      port: 9,
+      sharedSecret: 'test-secret',
+      close: async () => {},
+    };
+  });
+
+  const harness = createFakeCtx();
+  try {
+    mod.apply(harness.ctx, { __test: { disableCatalogWarmup: true } });
+    const state = mod.__getApplyState(harness.ctx);
+    // shim 是异步启动的，等它拿到依赖。
+    for (let i = 0; i < 50 && shimDeps === null; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(shimDeps, 'shim 应已启动并收到依赖');
+    assert.ok(shimDeps.metrics, 'shim 必须收到外部指标窗口，而不是自建一份');
+    assert.equal(
+      state.deps.snapshotMetrics().chat.count,
+      0,
+      '未发生请求时窗口应为空，而不是缺字段',
+    );
+
+    // 模拟 shim 记完一次请求：卡片必须能立刻读到。
+    shimDeps.metrics.recordChat({ ok: true, code: 'OK', ttftMs: 1200, totalMs: 3000, outputChars: 10 });
+    const snapshot = state.deps.snapshotMetrics();
+    assert.equal(snapshot.chat.count, 1, 'shim 记的请求必须出现在卡片快照里');
+    assert.equal(snapshot.chat.ok, 1);
+
+    await harness.unload();
+  } finally {
+    mod.__setChatShimFactoryForTest(null);
+    resetCatalog();
+    resetModelPreferences();
+  }
+});
+
 test('apply 永不抛：provider 注册失败也降级为日志 + 清理', async (t) => {
   const mod = await loadIndex(t);
   if (mod === null) return;
