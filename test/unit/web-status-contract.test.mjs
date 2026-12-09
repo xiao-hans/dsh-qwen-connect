@@ -617,3 +617,88 @@ test('safeMessage 兜底脱敏 JWT/Bearer/token=', () => {
   assert.ok(!out.includes('Bearer'));
   assert.ok(!out.includes('token='));
 });
+
+// ------------------------------------------------- 分片 C：额度三分支的状态负载
+
+const WALLETS_SIDE = {
+  balance: 2118.5,
+  pools: [
+    { kind: 'daily', remaining: 118.5, validTo: '2026-12-11T00:00:00Z' },
+    { kind: 'long-term', remaining: 2000, validTo: null },
+  ],
+  runsOutAt: '2026-12-11T00:00:00.000Z',
+  runsOut: 127,
+};
+
+test('三分支状态负载：有 total → 进度窗字段齐全且无 pools', async () => {
+  const handler = qwenWorkStatusHandler(
+    baseDeps({
+      getAccountContext: async () => ({
+        user: { name: '付费账号' },
+        plan: { name: 'Pro' },
+        quota: { remaining: 750, total: 1000, used: 250 },
+      }),
+    }),
+  );
+  await withServer(handler, async (port) => {
+    const res = await rawRequest(port, { path: QWENWORK_STATUS_PATH });
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.text);
+    assert.equal(body.schema, 2);
+    assert.equal(body.total, 1000);
+    assert.equal(body.used, 250);
+    assert.equal(body.remaining, 750);
+    assert.equal(body.pools, undefined);
+    assert.equal(body.runsOutAt, undefined);
+    assert.equal(body.usedPercentage === undefined || body.usedPercentage === 25, true);
+  });
+});
+
+test('三分支状态负载：total 为 null → 余额 + 池 + 下一批到期，used 保持缺失', async () => {
+  const handler = qwenWorkStatusHandler(
+    baseDeps({
+      getAccountContext: async () => ({
+        user: { name: '个人账号' },
+        plan: { name: 'Free' },
+        quota: { remaining: 2100, total: null, used: null, exceeded: false },
+        wallets: WALLETS_SIDE,
+      }),
+    }),
+  );
+  await withServer(handler, async (port) => {
+    const res = await rawRequest(port, { path: QWENWORK_STATUS_PATH });
+    const body = JSON.parse(res.text);
+    assert.equal(body.remaining, 2100);
+    assert.equal('used' in body, false, 'null 不许变成 0');
+    assert.equal('total' in body, false, 'null 不许变成 0');
+    assert.deepEqual(body.pools, [
+      { kind: 'daily', remaining: 118.5 },
+      { kind: 'long-term', remaining: 2000 },
+    ]);
+    assert.equal(body.runsOutAt, '2026-12-11T00:00:00.000Z');
+    assert.equal(body.runsOut, 127);
+    assert.equal(body.exceeded, false);
+    // 脱敏不受新增字段影响
+    assert.ok(!res.text.includes('eyJ'));
+  });
+});
+
+test('三分支状态负载：exceeded → 标志下发而 used 仍由渲染层决定', async () => {
+  const handler = qwenWorkStatusHandler(
+    baseDeps({
+      getAccountContext: async () => ({
+        user: { name: '个人账号' },
+        plan: { name: 'Free' },
+        quota: { remaining: 0, total: null, used: null, exceeded: true },
+      }),
+    }),
+  );
+  await withServer(handler, async (port) => {
+    const res = await rawRequest(port, { path: QWENWORK_STATUS_PATH });
+    const body = JSON.parse(res.text);
+    assert.equal(body.remaining, 0);
+    assert.equal(body.exceeded, true);
+    assert.equal('used' in body, false, '数据层不得把 used 改成 100');
+    assert.equal(body.pools, undefined);
+  });
+});

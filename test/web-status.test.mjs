@@ -567,3 +567,107 @@ test('registerQwenWorkStatusRoute：只在提供 setPreferences 时挂 settings 
   registerQwenWorkStatusRoute(ctx, { ...makeDeps(), setPreferences: () => ({}) });
   assert.equal(mounts.some((r) => r.path === QWENWORK_SETTINGS_PATH), true, '有首选项注入才注册写回端点');
 });
+
+// ------------------------------------------------- 分片 C：额度三分支的数据透传
+
+const FREE_ACCOUNT = {
+  user: { name: 'Test User', username: 'testuser01' },
+  plan: { name: 'Free', pid: 'subscription-cn-free', isPersonalVersion: true },
+  quota: { remaining: 2100, total: null, used: null, unit: 'credits', exceeded: false },
+};
+
+const WALLET_PAYLOAD = {
+  balance: 2118.5,
+  pools: [
+    { kind: 'daily', remaining: 118.5, validTo: '2026-12-11T00:00:00Z' },
+    { kind: 'long-term', remaining: 2000, validTo: null },
+  ],
+  runsOutAt: '2026-12-11T00:00:00.000Z',
+  runsOut: 127,
+};
+
+test('null 分支：pools/runsOutAt/runsOut 原样下发给卡片', async () => {
+  const status = await qwenWorkWebStatus({
+    getAccountContext: async () => ({ ...FREE_ACCOUNT, wallets: WALLET_PAYLOAD }),
+    tokenAvailable: async () => true,
+    models: () => [],
+    provider: 'qwenwork',
+  });
+  assert.equal(status.remaining, 2100);
+  assert.equal(status.used, undefined);
+  assert.equal(status.total, undefined);
+  assert.deepEqual(status.pools, [
+    { kind: 'daily', remaining: 118.5 },
+    { kind: 'long-term', remaining: 2000 },
+  ]);
+  assert.equal(status.runsOutAt, '2026-12-11T00:00:00.000Z');
+  assert.equal(status.runsOut, 127);
+  assert.equal(status.exceeded, false, '真实 exceeded 标志要下发');
+});
+
+test('有 total 的分支不下发 pools（窗口数据已经齐全）', async () => {
+  const status = await qwenWorkWebStatus({
+    getAccountContext: async () => ({
+      user: { name: 'Paid' },
+      plan: { name: 'Pro' },
+      quota: { remaining: 750, total: 1000, used: 250 },
+    }),
+    tokenAvailable: async () => true,
+    models: () => [],
+    provider: 'qwenwork',
+  });
+  assert.equal(status.total, 1000);
+  assert.equal(status.used, 250);
+  assert.equal(status.pools, undefined);
+  assert.equal(status.runsOutAt, undefined);
+  assert.equal(status.runsOut, undefined);
+  assert.equal(status.exceeded, undefined, '上游没给标志就不要造一个');
+});
+
+test('exceeded 分支：数据层只透传原值，used 仍是 null', async () => {
+  const status = await qwenWorkWebStatus({
+    getAccountContext: async () => ({
+      ...FREE_ACCOUNT,
+      quota: { remaining: 0, total: null, used: null, unit: 'credits', exceeded: true },
+    }),
+    tokenAvailable: async () => true,
+    models: () => [],
+    provider: 'qwenwork',
+  });
+  assert.equal(status.remaining, 0, '真实 0 要保留');
+  assert.equal(status.exceeded, true);
+  assert.equal(status.used, undefined, '数据层不得把 used 改成 100');
+});
+
+test('钱包读失败（无 wallets 字段）不降级余额', async () => {
+  const status = await qwenWorkWebStatus({
+    getAccountContext: async () => ({ ...FREE_ACCOUNT }),
+    tokenAvailable: async () => true,
+    models: () => [],
+    provider: 'qwenwork',
+  });
+  assert.equal(status.remaining, 2100);
+  assert.equal(status.pools, undefined);
+  assert.equal(status.runsOutAt, undefined);
+});
+
+test('钱包字段畸形时丢弃而不是编造', async () => {
+  const status = await qwenWorkWebStatus({
+    getAccountContext: async () => ({
+      ...FREE_ACCOUNT,
+      wallets: {
+        balance: 1,
+        pools: [{ kind: 'daily' }, { remaining: 5 }, { kind: 'monthly', remaining: 'NaN' }, null, { kind: 'long-term', remaining: 0 }],
+        runsOutAt: 'not-a-date',
+        runsOut: 'many',
+      },
+    }),
+    tokenAvailable: async () => true,
+    models: () => [],
+    provider: 'qwenwork',
+  });
+  assert.deepEqual(status.pools, [{ kind: 'long-term', remaining: 0 }], '只保留形状正确的池子');
+  assert.equal(status.runsOutAt, undefined, '非法时间戳要丢弃');
+  assert.equal(status.runsOut, undefined, '非法数值要丢弃');
+  assert.equal(status.remaining, 2100);
+});
