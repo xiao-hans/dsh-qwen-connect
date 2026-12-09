@@ -123,6 +123,32 @@ test('normalizeUpstreamModel：price_factor 为 0 才是真免费', () => {
   assert.match(displayName(info), /免费/);
 });
 
+// ---------------------------------------------------------------------------
+// 分片 H1：逐模型输出上限学习（上游 catalog 下发时采信，学不到回退 32000）
+// 实测 payload（2026-11-18）不携带输出字段，因此学习路径用合成条目验证；
+// 回退路径就是上面真实条目的 `maxTokens === MAX_OUTPUT_TOKENS` 断言。
+// ---------------------------------------------------------------------------
+
+test('normalizeUpstreamModel：max_output_tokens 下发时直接采信', () => {
+  const info = normalizeUpstreamModel({ key: 'm', max_output_tokens: 131072 });
+  assert.equal(info.maxTokens, 131072);
+});
+
+test('normalizeUpstreamModel：别名 maxOutputTokens 同样采信，优先级低于 max_output_tokens', () => {
+  assert.equal(normalizeUpstreamModel({ key: 'm', maxOutputTokens: 65536 }).maxTokens, 65536);
+  assert.equal(
+    normalizeUpstreamModel({ key: 'm', max_output_tokens: 131072, maxOutputTokens: 65536 }).maxTokens,
+    131072,
+  );
+});
+
+test('normalizeUpstreamModel：非法上限（0/负数/非有限/字符串）回退 32000，不抛', () => {
+  for (const bad of [0, -1, Number.POSITIVE_INFINITY, Number.NaN, '131072', null]) {
+    const info = normalizeUpstreamModel({ key: 'm', max_output_tokens: bad });
+    assert.equal(info.maxTokens, MAX_OUTPUT_TOKENS, `值 ${String(bad)} 必须回退实测兑底`);
+  }
+});
+
 test('normalizeUpstreamModel：无 context_config 才退回实测保守值', () => {
   const info = normalizeUpstreamModel({ key: 'm' });
   assert.equal(info.contextWindow, MAX_INPUT_TOKENS);
@@ -211,7 +237,7 @@ test('fetchModelCatalog：走 GET + mode=auth，并在 finally 释放会话', as
     getCredential: async () => ({ token: 't' }),
     endpoint: 'https://example.invalid',
     signerFactory: fakeSigner(calls),
-    fetchImpl: async (url, init) => {
+    fetchImpl: async (_url, init) => {
       assert.equal(init.method, 'GET');
       assert.equal(init.headers['X-Test'], '1');
       return { ok: true, status: 200, json: async () => REAL_PAYLOAD };

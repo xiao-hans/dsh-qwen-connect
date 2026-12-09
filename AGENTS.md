@@ -172,7 +172,7 @@ node -e "import('node:fs').then(fs=>{const p=JSON.parse(fs.readFileSync('package
 - 目录变更 → 选择器刷新已闭合（0.2.9）：`lib/model-catalog.js` 的 `refresh()` 成功写入目录后调用 `deps.onCatalogChanged()`（失败不通知，回调异常被吞并 warn 一次）；`lib/index.js` 把它接到 `notifyCatalogChanged = () => { adapter.invalidate(); ctx.emit('llm/adapters-updated'); }`，两半各自 try/catch，`apply()` 仍不抛（红线 1）。**不要改成只在 `getModels()` 里懒刷新**——宿主不主动重读。
 - 模型偏好（首选 + 逐个停用）走**插件自持 `settings.json`**，不走宿主 `settings.update`：后者写 `<profile>/cordis.patch.yml` 且每次写都会 reconcile loader tree、热重挂插件 fiber，对高频点击的开关过重。路径 `<profile>/.dsh-qwen-connect/settings.json`（`lib/settings-store.js`，原子 tmp+rename，`__writes` 计数）。浏览器经 loopback `POST /plugins/dsh-qwen-connect/settings`（`lib/web-status.js` 的 `qwenWorkSettingsHandler`，白名单只认 `disabledModels` + `defaultModel`）。生效判定只在 host 侧算（`lib/models.js` 的 `preferredCatalog()` / `effectiveDefaultKey()`），卡片不做乐观更新，写回后重读状态。
 - **「首选」语义（D2-A，2026-12-08 拍板）**：前端文案统一称「首选」，只承诺**插件内排序**（`preferredCatalog()` 置顶 + 徽章），宿主新会话的默认模型由 DSH 自己管理，UI 必须明示这一点。`ModelDescriptor.isDefault` 在**宿主 peer 源码未见消费（未证实）**，措辞不得升级为更强的否定结论；检索命令与锚点见定稿方案附录 C。`@earendil-works/pi-ai` 在本机是死 Junction（npm-cache 已清），无法从源码复核。
-- `pro` 对高重复输入（`'测'.repeat(500)`）会 >60s 挂起，属上游行为；已用显式 `parameters.max_tokens=32000` + 流空闲超时兜住。复现脚本 `research/probes-2026-09-14/verify-max-tokens.mjs`。
+- `pro` 对高重复输入（`'测'.repeat(500)`）会 >60s 挂起，属上游行为；已用显式 `parameters.max_tokens`（有 catalog 逐模型上限则用之，否则实测兜底 32000）+ 流空闲超时兜住。复现脚本 `research/probes-2026-09-14/verify-max-tokens.mjs`。
 - `reasoning_effort='low'` 对 flash 无稳定效果（见 `research/buddy2api-probes/probe-flash-thinking.mjs`）。
 - 平台限制：macOS/Linux 不支持（DPAPI + `%APPDATA%`）；跨 Windows 用户必须重新登录；凭证不可拷贝。
 
