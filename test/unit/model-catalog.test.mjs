@@ -233,7 +233,10 @@ test('fetchModelCatalog：非 2xx 抛错，且仍释放会话', async () => {
       signerFactory: fakeSigner(calls),
       fetchImpl: async () => ({ ok: false, status: 403, json: async () => ({}) }),
     }),
-    /model\/list HTTP 403/,
+    (e) => /model\/list HTTP 403/.test(e.message)
+      // 403 归入 auth 分类；响应体没有 verify 文案时不冒进要求重登
+      && e.kind === 'auth'
+      && e.hint === null,
   );
   assert.equal(calls.at(-1).disposed, true);
 });
@@ -383,5 +386,101 @@ test('createCatalogChanged：通知回调抛异常被吞掉，refresh 结果不�
   assert.equal(meta.source, 'upstream', '目录仍应视为已更新');
   assert.equal(meta.stale, false);
   assert.equal(warnings.length, 1, '通知失败要留下可见痕迹');
+  resetCatalog();
+});
+
+test('fetchModelCatalog：403 verify 失败 → kind=auth + hint=relogin', async () => {
+  await assert.rejects(
+    fetchModelCatalog({
+      getCredential: async () => ({ token: 't' }),
+      endpoint: 'https://example.invalid',
+      signerFactory: fakeSigner([]),
+      fetchImpl: async () => ({
+        ok: false,
+        status: 403,
+        text: async () => JSON.stringify({ message: 'User identity could not be verified' }),
+      }),
+    }),
+    (e) => e.kind === 'auth' && e.hint === 'relogin' && /model\/list HTTP 403/.test(e.message),
+  );
+});
+
+test('fetchModelCatalog：503 → kind=service-unavailable，500 → kind=server-error', async () => {
+  const fetchWith = (status) => async () => ({ ok: false, status, text: async () => '' });
+  for (const [status, kind] of [[503, 'service-unavailable'], [500, 'server-error']]) {
+    await assert.rejects(
+      fetchModelCatalog({
+        getCredential: async () => ({ token: 't' }),
+        endpoint: 'https://example.invalid',
+        signerFactory: fakeSigner([]),
+        fetchImpl: fetchWith(status),
+      }),
+      (e) => e.kind === kind && e.status === status,
+      `HTTP ${status} 应分类为 ${kind}`,
+    );
+  }
+});
+
+test('createCatalogRefresher：503/500 保留旧目录并标 dirty（stale），不抛', async () => {
+  for (const status of [503, 500]) {
+    resetCatalog();
+    setActiveCatalog(normalizeCatalog(REAL_PAYLOAD));
+    const warnings = [];
+    const refresher = createCatalogRefresher({
+      getCredential: async () => ({ token: 't' }),
+      endpoint: 'https://example.invalid',
+      signerFactory: fakeSigner([]),
+      fetchImpl: async () => ({ ok: false, status, text: async () => '' }),
+      now: () => 1000,
+      logger: { warn: (...args) => warnings.push(args) },
+    });
+    const meta = await refresher.refresh();
+    assert.equal(meta.stale, true, `HTTP ${status} 应标 stale`);
+    assert.equal(meta.count, 3, `HTTP ${status} 不得清空上一次成功的目录`);
+    assert.equal(meta.kind, status === 503 ? 'service-unavailable' : 'server-error');
+    assert.equal(meta.hint, null);
+    assert.equal(warnings.length, 1);
+    assert.match(String(warnings[0][0]), new RegExp(`HTTP ${status}|${status === 503 ? '503' : '5xx'}`));
+  }
+  resetCatalog();
+});
+
+test('createCatalogRefresher：403 verify 失败 → meta.hint=relogin，目录保留', async () => {
+  resetCatalog();
+  setActiveCatalog(normalizeCatalog(REAL_PAYLOAD));
+  const refresher = createCatalogRefresher({
+    getCredential: async () => ({ token: 't' }),
+    endpoint: 'https://example.invalid',
+    signerFactory: fakeSigner([]),
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      text: async () => JSON.stringify({ message: 'User identity could not be verified' }),
+    }),
+    now: () => 1000,
+    logger: { warn: () => {} },
+  });
+  const meta = await refresher.refresh();
+  assert.equal(meta.stale, true);
+  assert.equal(meta.hint, 'relogin');
+  assert.equal(meta.kind, 'auth');
+  assert.equal(meta.count, 3);
+  resetCatalog();
+});
+
+test('createCatalogRefresher：无上次成功目录时失败仍回落静态兜底表', async () => {
+  resetCatalog();
+  const refresher = createCatalogRefresher({
+    getCredential: async () => ({ token: 't' }),
+    endpoint: 'https://example.invalid',
+    signerFactory: fakeSigner([]),
+    fetchImpl: async () => ({ ok: false, status: 503, text: async () => '' }),
+    now: () => 1000,
+    logger: { warn: () => {} },
+  });
+  const meta = await refresher.refresh();
+  assert.equal(meta.source, 'fallback');
+  assert.equal(meta.stale, true);
+  assert.equal(getActiveCatalog(), FALLBACK_QWENWORK_MODELS);
   resetCatalog();
 });
