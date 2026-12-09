@@ -313,8 +313,12 @@ function createQwenWorkAdapter(getBaseUrl, getSharedSecret, image = {}, catalogR
 /**
  * shim 的进程级单例。多个 provider 实例共享同一个监听端口，避免端口泄漏。
  *
- * @type {Promise<{ baseUrl: string, port: number, close: () => Promise<void> }> | null}
+ * 指标也必须与 shim 同生命周期：状态卡和聊天请求读写同一份窗口，
+ * 否则请求写进 shim 自建计数器，卡片永远读到 0。
  */
+const sharedChatMetrics = createMetrics();
+
+/** @type {Promise<{ baseUrl: string, port: number, close: () => Promise<void> }> | null} */
 let shimPromise = null;
 /** shim 就绪后缓存的 baseUrl；未就绪为 null。 */
 let shimBaseUrl = null;
@@ -347,14 +351,19 @@ export function __lifecycleStats() {
  * 会因 provider 缺失而信息不全），但 `shimBaseUrl` 保持 null，发起对话时
  * 会得到明确错误而非静默失败。
  *
- * @param {{ logger?: any }} [opts]
+ * @param {{ logger?: any, metrics?: ReturnType<typeof createMetrics> }} [opts]
  * @returns {Promise<string | null>}
  */
 export async function ensureChatShim(opts = {}) {
   if (shimBaseUrl !== null) return shimBaseUrl;
   if (shimPromise === null) {
     shimPromise = (async () => {
-      if (shimFactory !== null) return shimFactory({ logger: opts.logger });
+      if (shimFactory !== null) {
+        return shimFactory({
+          logger: opts.logger,
+          metrics: opts.metrics ?? sharedChatMetrics,
+        });
+      }
       // 从约定入口导入（实现在 chat-shim.js，signer-shim.js 是稳定转发层）
       const { startChatShim } = await import('./signer-shim.js');
       const { getValidCredential } = await import('./credentials-seam.js');
@@ -365,6 +374,9 @@ export async function ensureChatShim(opts = {}) {
         // 端点不在此固定：chat-shim 的 getSession 每次随凭据解析
         // （resolveGatewayEndpoint，VPC 租户自动走租户网关）。
         logger: opts.logger,
+        // 与状态卡共用一份指标窗口：shim 是进程级单例，指标也必须是。
+        // 不传的话 shim 会自建一份，`/status` 里的「会话表现」永远是 0。
+        metrics: opts.metrics ?? sharedChatMetrics,
       });
     })();
     shimPromise.catch((error) => {
@@ -513,7 +525,8 @@ function createStatusCache(options = {}) {
 function createApplyState(ctx) {
   const state = {
     ctx,
-    metrics: createMetrics(),
+    // 与 shim 共用同一份窗口：聊天请求由 shim 记，卡片从这里读。
+    metrics: sharedChatMetrics,
     statusCache: createStatusCache(),
     catalogRefresher: null,
     deps: null,
