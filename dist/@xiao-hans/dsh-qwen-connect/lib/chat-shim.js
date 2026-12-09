@@ -41,6 +41,7 @@ import { recordSample } from './perf.js';
 import { createMetrics } from './metrics.js';
 import { trace as appendTrace, flushTrace } from './trace.js';
 import * as credentialSeam from './credentials-seam.js';
+import { classifyUpstreamFailure, unwrapEnvelopedError } from './upstream-errors.js';
 
 /** shim 对外暴露的 OpenAI 兼容路径。 */
 export const CHAT_COMPLETIONS_PATH = '/v1/chat/completions';
@@ -139,6 +140,47 @@ export function isRetryableStatus(status) {
 export const UPSTREAM_HEADER_TIMEOUT_MS = 180_000;
 
 /**
+ * 上游排队（10605）状态机的常量。
+ *
+ * 10605 / `isQueued` 的含义是「队列满了，稍后重发」，不是失败：凭证有效、
+ * 请求也没写错，干等或盲目重试都只会把队列位置弄丢。字段名与语义对齐
+ * 参考实现（只读核对），全部可经 `deps.queue` 注入覆盖——测试用短周期
+ * 值驱动状态机，不真实等 4 分钟。
+ */
+export const QUEUE = Object.freeze({
+  /** GET 队列状态查询端点（query：requestSetId / modelKey / queueType）。 */
+  statusPath: '/algo/api/v2/service/ask/queue/status',
+  /** POST 归还排队租约端点。 */
+  finishPath: '/algo/api/v2/service/ask/finish',
+  /** 流式等待期向客户端写 SSE 注释帧（`: keep-alive`）的间隔。 */
+  beatMs: 10_000,
+  /** 一次请求愿意花在「等队列放行」上的总预算。 */
+  budgetMs: 240_000,
+  /** 最多「等满一轮放行再重发」的次数。 */
+  recoveries: 10,
+  /** 状态接口连续失败/不可解析的次数上限。 */
+  failures: 3,
+  /** 轮询退避的下限与上限。 */
+  backoffMinMs: 500,
+  backoffMaxMs: 30_000,
+  /** 单次状态查询的超时。 */
+  askTimeoutMs: 30_000,
+  /** 归还租约请求的超时。 */
+  finishTimeoutMs: 3_000,
+  /** 放弃排队时建议客户端的重试间隔（上游没给 retryAfterSeconds 时）。 */
+  retryAfterMs: 30_000,
+});
+
+/** 流式响应头：排队保活提前发头与正式流式段共用同一份。 */
+const SSE_RESPONSE_HEADERS = Object.freeze({
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'Cache-Control': 'no-store',
+  Connection: 'keep-alive',
+  // 明确禁止缓冲，保证真流式
+  'X-Accel-Buffering': 'no',
+});
+
+/**
  * 向签名后的上游端点发起请求，对可重试状态码做有限次重试。
  *
  * ⚠️ 调用方必须保证这发生在「向客户端写任何 SSE 之前」——一旦响应开始，
@@ -148,8 +190,9 @@ export const UPSTREAM_HEADER_TIMEOUT_MS = 180_000;
  * @param {string} bodyJson 已构造好的请求体
  * @param {string} modelKey 模型键
  * @param {{ warn?: Function }} log 日志器
- * @param {{ headerTimeoutMs?: number, signal?: AbortSignal }} [opts]
- * @returns {Promise<Response>}
+ * @param {{ headerTimeoutMs?: number, signal?: AbortSignal, fetchImpl?: Function }} [opts]
+ * @returns {Promise<{ response: Response, text: string|null }>} `text` 是非 2xx
+ *   响应体（已读掉、算作判定材料）；2xx 时为 null，body 流未被触碰。
  */
 async function fetchUpstreamWithRetry(session, bodyJson, modelKey, log, opts = {}) {
   const headerTimeoutMs = opts.headerTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
@@ -207,18 +250,29 @@ async function fetchUpstreamWithRetry(session, bodyJson, modelKey, log, opts = {
       if (headerTimer !== null) clearTimeout(headerTimer);
     }
 
-    if (response.ok || !isRetryableStatus(response.status)) return response;
+    if (response.ok) return { response, text: null };
 
-    // 可重试状态：读掉 body 释放连接，再退避重试。
+    // 非 2xx：先把 body 读掉（释放连接，同时它就是判定材料）。
+    const text = await response.text().catch(() => '');
+
+    // ⚠️ 排队（10605 / isQueued / serviceAvailable:false）**不计入重试预算**：
+    // 这不是失败，而是「队列满了，等放行后重发」。在这里重试三次同一个
+    // 503 只是把三次排队位置都丢掉，最终仍会把 503 当错误透传给客户端。
+    // 判定材料原样上交，由调用方进入队列等待。
+    if (classifyUpstreamFailure(failureFromBody(text, response.status)).semantic === 'queued') {
+      return { response, text };
+    }
+    if (!isRetryableStatus(response.status)) return { response, text };
+
+    // 可重试状态：退避后重试（body 已读，连接已释放）。
     if (attempt < UPSTREAM_MAX_ATTEMPTS) {
-      await response.text().catch(() => '');
       log.warn?.(
         `dsh-qwen-connect: upstream ${response.status} (attempt ${attempt}/${UPSTREAM_MAX_ATTEMPTS}), retrying`,
       );
       await delay(UPSTREAM_RETRY_BASE_DELAY_MS * attempt);
       continue;
     }
-    return response; // 最后一次仍失败：交给调用方按原状态码处理
+    return { response, text }; // 最后一次仍失败：交给调用方按原状态码处理
   }
   if (lastError !== null) throw lastError;
   /* c8 ignore next */
@@ -228,6 +282,275 @@ async function fetchUpstreamWithRetry(session, bodyJson, modelKey, log, opts = {
 /** 等待若干毫秒。 */
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ---------------------------------------------------------------------------
+// 排队（10605）状态机：纯函数 + IO 辅助
+// ---------------------------------------------------------------------------
+// 语义：10605 / isQueued 不是失败，而是「队列满了，稍后重发」。判定来自
+// upstream-errors 的失败分类表；这里只负责「等放行」与「归还租约」。
+
+/** 尽力把文本解析成 JSON 对象；任何失败都返回 null（永不抛）。 */
+function tryParseObject(text) {
+  if (typeof text !== 'string') return null;
+  let trimmed = text.trim();
+  // 容错：调用方可能直接传入整行 SSE（含 `data:` 前缀）。
+  if (trimmed.startsWith('data:')) trimmed = trimmed.slice(5).trim();
+  if (trimmed === '' || trimmed[0] !== '{') return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 在信封对象里宽度优先下钻 `data/result/message/body`（字符串化的 JSON 再
+ * 剥一层），返回第一个满足谓词的对象；找不到返回 null。
+ *
+ * 为什么不用固定路径：上游同一含义的字段会出现在不同层级——HTTP 错误体是
+ * `{code,message}`、SSE 信封是 `{statusCodeValue,body:"<json>"}`、队列状态是
+ * `{data:{...}}` 或 `{result:{...}}`。节点数与深度都有上限，畸形结构拖不死。
+ */
+function findEnvelopeNode(root, accept) {
+  const pending = [];
+  if (root !== null && typeof root === 'object' && !Array.isArray(root)) pending.push(root);
+  let visited = 0;
+  while (pending.length > 0 && visited < 64) {
+    const node = pending.shift();
+    visited += 1;
+    if (accept(node)) return node;
+    for (const key of ['data', 'result', 'message', 'body']) {
+      let value = node[key];
+      if (typeof value === 'string') value = tryParseObject(value);
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) pending.push(value);
+    }
+  }
+  return null;
+}
+
+/** 从队列状态响应体提取判定字段；解析不出返回 null（永不抛）。 */
+function queueStateOf(text) {
+  const root = tryParseObject(text);
+  if (root === null) return null;
+  const node = findEnvelopeNode(
+    root,
+    (n) => n.isQueued !== undefined || n.serviceAvailable !== undefined,
+  );
+  if (node === null) return null;
+  const retrySeconds = Number(node.retryAfterSeconds);
+  const queueCount = Number(node.queueCount);
+  return {
+    isQueued: typeof node.isQueued === 'boolean' ? node.isQueued : undefined,
+    serviceAvailable:
+      typeof node.serviceAvailable === 'boolean' ? node.serviceAvailable : undefined,
+    ...(typeof node.queueType === 'string' ? { queueType: node.queueType } : {}),
+    ...(typeof node.modelKey === 'string' ? { modelKey: node.modelKey } : {}),
+    retryAfterSeconds: Number.isFinite(retrySeconds) && retrySeconds > 0 ? retrySeconds : null,
+    queueCount: Number.isFinite(queueCount) && queueCount >= 0 ? queueCount : null,
+  };
+}
+
+/**
+ * 队列是否已放行：`isQueued` 必须明确为 false，且 `serviceAvailable` 不是 false。
+ * 缺字段一律**不算**放行——宁可多等一轮，也不要把排队请求当成功重发。
+ */
+function queueReady(state) {
+  return state !== null && state.isQueued === false && state.serviceAvailable !== false;
+}
+
+/**
+ * 从失败载体（HTTP 错误响应体，或 SSE 错误帧的原始信封）提取分类判据。
+ *
+ * 双层信封（403 的 message 里再包一层 10605）优先剥层；否则下钻找带
+ * `code`/`isQueued`/`serviceAvailable` 的对象。永不抛。
+ *
+ * @param {string} text
+ * @param {number|undefined} httpStatus
+ */
+function failureFromBody(text, httpStatus) {
+  const raw = typeof text === 'string' ? text.trim() : '';
+  const unwrapped = unwrapEnvelopedError(raw);
+  if (unwrapped !== null) return { ...unwrapped, httpStatus };
+  const root = tryParseObject(raw);
+  const node =
+    root === null
+      ? null
+      : findEnvelopeNode(
+          root,
+          (n) =>
+            n.code !== undefined || n.isQueued !== undefined || n.serviceAvailable !== undefined,
+        );
+  if (node === null) return { bodyCode: undefined, message: raw, httpStatus };
+  const retrySeconds = Number(node.retryAfterSeconds);
+  return {
+    bodyCode: node.code,
+    message: typeof node.message === 'string' ? node.message : raw,
+    ...(typeof node.isQueued === 'boolean' ? { isQueued: node.isQueued } : {}),
+    ...(typeof node.serviceAvailable === 'boolean'
+      ? { serviceAvailable: node.serviceAvailable }
+      : {}),
+    ...(typeof node.queueType === 'string' ? { queueType: node.queueType } : {}),
+    retryAfterSeconds: Number.isFinite(retrySeconds) && retrySeconds > 0 ? retrySeconds : null,
+    httpStatus,
+  };
+}
+
+/** 建议客户端的重试间隔：上游 retryAfterSeconds > 分类表缺省 > 30s。 */
+function retryAfterMsOf(failure, verdict) {
+  const fromSeconds = Number(failure?.retryAfterSeconds);
+  if (Number.isFinite(fromSeconds) && fromSeconds > 0) return fromSeconds * 1000;
+  if (typeof verdict?.retryAfterMs === 'number' && Number.isFinite(verdict.retryAfterMs)) {
+    return verdict.retryAfterMs;
+  }
+  return QUEUE.retryAfterMs;
+}
+
+/** 去掉签名头里的 Content-Type（GET 无请求体，带了反而可能被判不合法）。 */
+function headersWithoutContentType(headers) {
+  const out = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (key.toLowerCase() === 'content-type') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * 拉一次队列状态。**永不抛**：网络错误 / 签名失败返回 null（由调用方计数），
+ * 非 200 原样上交状态码（404 表示队列已不认识该请求）。
+ */
+async function fetchQueueStatus({ session, hints, queue, signal, fetchImpl }) {
+  const params = new URLSearchParams({
+    requestSetId: hints.requestSetId ?? '',
+    modelKey: hints.modelKey ?? '',
+  });
+  if (typeof hints.queueType === 'string' && hints.queueType !== '') {
+    params.set('queueType', hints.queueType);
+  }
+  const path = `${QUEUE.statusPath}?${params.toString()}`;
+  let signed;
+  try {
+    if (typeof session?.signRequest !== 'function') return null;
+    signed = session.signRequest({ path, method: 'GET', mode: 'auth' });
+  } catch {
+    return null;
+  }
+  const askAbort = new AbortController();
+  const timer = setTimeout(() => askAbort.abort('queue status timeout'), queue.askTimeoutMs);
+  try {
+    const pollSignal =
+      signal === undefined ? askAbort.signal : AbortSignal.any([signal, askAbort.signal]);
+    const response = await (fetchImpl ?? globalThis.fetch)(signed.url, {
+      method: 'GET',
+      headers: headersWithoutContentType(signed.headers),
+      signal: pollSignal,
+    });
+    if (response.status !== 200) return { status: response.status, text: '' };
+    const text = await response.text().catch(() => '');
+    return { status: 200, text };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 等待队列放行。**永不抛**；结果以 `{ ready, reason }` / `{ ready, state }` 表达。
+ * reason：`budget`（总预算耗尽）｜`status-failed`（状态接口连续失败）｜
+ *        `status-gone`（404：队列已不认识该请求）｜`aborted`（客户端断开）。
+ *
+ * 轮询间隔从 backoffMinMs 起指数增长、封顶 backoffMaxMs，且绝不越过放弃时刻。
+ */
+async function waitQueueTurn(opts) {
+  const queue = { ...QUEUE, ...(opts.queue ?? {}) };
+  const deadline = Date.now() + queue.budgetMs;
+  let polls = 0;
+  let failures = 0;
+  for (;;) {
+    if (opts.signal?.aborted === true) return { ready: false, reason: 'aborted' };
+    const now = Date.now();
+    if (now >= deadline) return { ready: false, reason: 'budget' };
+    const grown = queue.backoffMinMs * 2 ** Math.min(polls, 16);
+    const waitMs = Math.min(
+      Math.max(grown, queue.backoffMinMs),
+      queue.backoffMaxMs,
+      deadline - now,
+    );
+    polls += 1;
+    await delay(waitMs);
+    if (opts.signal?.aborted === true) return { ready: false, reason: 'aborted' };
+    const outcome = await fetchQueueStatus(opts);
+    if (outcome === null || outcome.status !== 200) {
+      if (outcome !== null && outcome.status === 404) return { ready: false, reason: 'status-gone' };
+      failures += 1;
+      if (failures >= queue.failures) return { ready: false, reason: 'status-failed' };
+      continue;
+    }
+    const state = queueStateOf(outcome.text);
+    if (state === null) {
+      failures += 1;
+      if (failures >= queue.failures) return { ready: false, reason: 'status-failed' };
+      continue;
+    }
+    failures = 0;
+    if (queueReady(state)) return { ready: true, state };
+  }
+}
+
+/**
+ * 放弃排队后归还租约（POST ask/finish）。**尽力而为**：任何失败只 warn，
+ * 绝不影响已经决定要给客户端的 503。
+ *
+ * 偏差说明：参考实现给该端点带 `?Encode=1` 并发送 encodeBody 信封；dsh 没有
+ * 等价的编码器，这里发明文 JSON（字段名保持一致），失败也不影响用户可见结果。
+ */
+async function releaseQueueLease(opts) {
+  const queue = { ...QUEUE, ...(opts.queue ?? {}) };
+  if (typeof opts.session?.signRequest !== 'function') return false;
+  let userId = '';
+  try {
+    userId = String((await opts.getCredential())?.user?.id ?? '');
+  } catch {
+    userId = '';
+  }
+  const payload = JSON.stringify({
+    model_key: opts.modelKey ?? '',
+    request_set_id: opts.hints?.requestSetId ?? '',
+    user_id: userId,
+    time_consumed: typeof opts.elapsedMs === 'number' ? opts.elapsedMs : 0,
+  });
+  let signed;
+  try {
+    signed = opts.session.signRequest({
+      path: QUEUE.finishPath,
+      method: 'POST',
+      mode: 'auth',
+      body: payload,
+    });
+  } catch (error) {
+    opts.log?.warn?.('dsh-qwen-connect: queue finish signing failed', safeMessage(error));
+    return false;
+  }
+  const finishAbort = new AbortController();
+  const timer = setTimeout(() => finishAbort.abort('queue finish timeout'), queue.finishTimeoutMs);
+  try {
+    const response = await (opts.fetchImpl ?? globalThis.fetch)(signed.url, {
+      method: 'POST',
+      headers: { ...headersWithoutContentType(signed.headers), 'Content-Type': 'application/json' },
+      body: typeof signed.body === 'string' && signed.body !== '' ? signed.body : payload,
+      signal: finishAbort.signal,
+    });
+    return response.ok === true;
+  } catch (error) {
+    opts.log?.warn?.('dsh-qwen-connect: queue finish request failed', safeMessage(error));
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -552,6 +875,8 @@ export function createChatShimHandler(deps) {
   const headerTimeoutMs = deps.getHeaderTimeoutMs ?? UPSTREAM_HEADER_TIMEOUT_MS;
   const log = deps.logger ?? {};
   const signerFactory = deps.signerFactory ?? createSignerSession;
+  // 排队状态机参数：缺省 QUEUE 常量；测试可经 deps.queue 注入短周期值。
+  const queue = { ...QUEUE, ...(deps.queue ?? {}) };
   // 请求指标窗口。可由上层注入以便状态接口读取同一份数据；缺省自建。
   const metrics = deps.metrics ?? createMetrics();
   // 共享密钥：优先用调用方传入的（startChatShim 会生成并传入），
@@ -763,18 +1088,48 @@ export function createChatShimHandler(deps) {
     // 首次使用，导致 TDZ 错误 `Cannot access 'upstreamAbort' before initialization`，
     // 使**所有**请求都直接 502。
     const upstreamAbort = new AbortController();
-    let upstream;
+    /** 上游响应（2xx 时 body 流未被触碰；非 2xx 时 body 已读成 peekedText）。 */
+    let upstream = null;
+    /** 非 2xx 时预先读掉的响应体（判定材料）；2xx 时为 null。 */
+    let peekedText = null;
     /** @type {Record<string, string>} */
     const upstreamRequestIds = {};
+    // `clientGone` / `write` 原本声明在流式段；上移到此处：排队等待期要写保活帧。
+    /** 客户端已断开。 */
+    let clientGone = false;
+    /** 写一块；客户端断开后不再写。 */
+    const write = (text) => {
+      if (clientGone || res.writableEnded) return false;
+      try {
+        res.write(text);
+        return true;
+      } catch {
+        clientGone = true;
+        return false;
+      }
+    };
+    /** SSE 响应头是否已发出（流式排队保活会提前发头）。 */
+    let headersWritten = false;
+    /** 排队轮询要用的事实：这次请求自己的 request_set_id / modelKey / queueType。 */
+    const queueHints = { requestSetId: requestId, modelKey, queueType: null, retryAfterMs: null };
+    /** 排队放弃原因（null = 没排队，或等到了放行）。 */
+    let queueGiveUp = null;
+    /** 非 2xx 且非排队时的判定结果（预先算好，避免二次解析）。 */
+    let failureInfo = null;
+    /** 请求体 JSON：排队重发必须用**同一个**请求（同一 request_set_id）。 */
+    let bodyJson = '';
     try {
       // tools 必须一并透传：否则模型收不到工具 schema，会编造自由文本格式。
       // 1.2.0 的 model_config 需要 is_vl / is_reasoning（规格 §3.6），取值来自
       // models.js 的静态目录声明（插件侧不动态拉 catalog）。
       const capabilities = resolveModelCapabilities(modelKey);
-      const bodyJson = buildInferBody({
+      bodyJson = buildInferBody({
         messages,
         modelKey,
         sessionId,
+        // 与顶层 requestId 同值 → request_set_id 也是它；排队轮询靠这个钥匙
+        // 在队列里找回「自己这一单」。
+        requestId,
         tools: body?.tools,
         isVl: capabilities.isVl,
         isReasoning: capabilities.isReasoning,
@@ -785,11 +1140,82 @@ export function createChatShimHandler(deps) {
         imageUrls: collectImageUrls(body),
       });
       stage = 'upstream-fetch';
-      upstream = await fetchUpstreamWithRetry(session, bodyJson, modelKey, log, {
-        signal: upstreamAbort.signal,
-        fetchImpl: gatewayFetch,
-        ...(headerTimeoutMs === undefined ? {} : { headerTimeoutMs }),
-      });
+      // ---- 排队循环 --------------------------------------------------
+      // 10605 / isQueued 不是失败，是「队列满了，等放行后重发」。循环体每次
+      // 都重新签名（签名含时间戳），但 body 不变——request_set_id 是队列找回
+      // 这一单的钥匙，换请求体等于换了一单，队列状态就接不上了。
+      let queueWaits = 0;
+      for (;;) {
+        const fetched = await fetchUpstreamWithRetry(session, bodyJson, modelKey, log, {
+          signal: upstreamAbort.signal,
+          fetchImpl: gatewayFetch,
+          ...(headerTimeoutMs === undefined ? {} : { headerTimeoutMs }),
+        });
+        upstream = fetched.response;
+        peekedText = fetched.text;
+        if (upstream.ok) break;
+
+        const text = peekedText ?? (await upstream.text().catch(() => ''));
+        peekedText = text;
+        const failure = failureFromBody(text, upstream.status);
+        const verdict = classifyUpstreamFailure(failure);
+        if (verdict.semantic !== 'queued') {
+          failureInfo = { text, failure, verdict };
+          break;
+        }
+        if (queueWaits >= queue.recoveries) {
+          queueGiveUp = 'recoveries';
+          break;
+        }
+        queueHints.queueType = failure.queueType ?? null;
+        queueHints.retryAfterMs = retryAfterMsOf(failure, verdict);
+        trace('queue-wait', { ms: Date.now() - reqT0, status: upstream.status, code: 'queued' });
+
+        // 流式请求先把 200 + SSE 头发出去，等待期用注释帧保活：客户端
+        // （pi-ai）对「久无字节」有自己的空闲判死，光是不报错还不够。
+        // 非流式请求静默等待——预算耗尽后才回 503 + Retry-After。
+        const streamed = body?.stream === true;
+        let beatTimer = null;
+        if (streamed && !headersWritten) {
+          res.writeHead(200, SSE_RESPONSE_HEADERS);
+          headersWritten = true;
+          settled = true;
+        }
+        if (streamed) {
+          beatTimer = setInterval(() => write(': keep-alive\n\n'), queue.beatMs);
+          beatTimer.unref?.();
+        }
+        // 等待期也要能感知客户端断开：中止轮询，不再白白占队列位置。
+        const onWaitClose = () => {
+          clientGone = true;
+          try {
+            upstreamAbort.abort('client disconnected');
+          } catch {
+            /* 已中止 */
+          }
+        };
+        res.once('close', onWaitClose);
+        let outcome;
+        try {
+          outcome = await waitQueueTurn({
+            session,
+            hints: queueHints,
+            queue,
+            signal: upstreamAbort.signal,
+            fetchImpl: gatewayFetch,
+          });
+        } finally {
+          if (beatTimer !== null) clearInterval(beatTimer);
+          res.off('close', onWaitClose);
+        }
+        if (outcome.ready !== true) {
+          queueGiveUp = outcome.reason;
+          break;
+        }
+        queueWaits += 1;
+        trace('queue-ready', { ms: Date.now() - reqT0, count: queueWaits });
+        // 放行：回到循环顶部重发（同一 bodyJson、新签名）。
+      }
       for (const name of ['x-request-id', 'x-acs-request-id', 'request-id', 'x-trace-id', 'x-correlation-id', 'traceparent']) {
         const value = upstream.headers.get(name);
         if (value !== null) upstreamRequestIds[name] = value;
@@ -810,34 +1236,123 @@ export function createChatShimHandler(deps) {
       recordChat({ ok: false, code: 'UPSTREAM_FAIL' });
       log.warn?.('dsh-qwen-connect: upstream request failed', safeMessage(error));
       await flushTrace();
-      jsonError(res, 502, safeMessage(error), 'api_error');
+      if (headersWritten) {
+        // 排队保活已把 200 发出去：不能再回 JSON 错误，只能流内报错收尾。
+        write(`data: ${JSON.stringify({ error: { message: safeMessage(error), type: 'api_error' } })}\n\n`);
+        write(SSE_DONE);
+        try {
+          if (!res.writableEnded) res.end();
+        } catch {
+          /* 已关闭 */
+        }
+      } else {
+        jsonError(res, 502, safeMessage(error), 'api_error');
+      }
       return;
     }
     stage = 'upstream-headers';
 
     if (!upstream.ok) {
-      const text = await upstream.text().catch(() => '');
+      const text = peekedText ?? (await upstream.text().catch(() => ''));
+      const failure = failureInfo !== null ? failureInfo.failure : failureFromBody(text, upstream.status);
+      const verdict =
+        failureInfo !== null ? failureInfo.verdict : classifyUpstreamFailure(failure);
       settled = true;
-      trace('upstream-rejected', { ms: Date.now() - reqT0, status: upstream.status });
-      recordChat({ ok: false, code: upstream.status >= 500 ? 'UPSTREAM_5XX' : 'UPSTREAM_REJECTED' });
-      // 401/403 说明当前凭证已不可用：清掉缓存，下一次请求重新取凭据。
-      if (upstream.status === 401 || upstream.status === 403) {
-        invalidateCredentialOnce(upstream.status);
-      }
+      trace('upstream-rejected', {
+        ms: Date.now() - reqT0,
+        status: upstream.status,
+        code: verdict.semantic,
+      });
+      recordChat({
+        ok: false,
+        code:
+          verdict.semantic === 'queued'
+            ? 'UPSTREAM_QUEUED'
+            : upstream.status >= 500
+              ? 'UPSTREAM_5XX'
+              : 'UPSTREAM_REJECTED',
+      });
+      // ⚠️ 只有「真鉴权失效」才清凭证缓存。排队（10605/403+信封）、额度
+      // （429）、内容审核、请求非法都必须保住凭证：把它们当鉴权失败清两次，
+      // 用户会被登出——而 10605 恰恰是「凭证完全正常，只是队列满」的证据。
+      if (verdict.invalidateCredential) invalidateCredentialOnce(upstream.status);
       log.warn?.('dsh-qwen-connect: upstream rejected', upstream.status);
+
+      if (verdict.semantic === 'queued') {
+        // 放弃排队：归还租约（失败只 warn），再按是否已发 SSE 头收尾。
+        const retryAfterMs = queueHints.retryAfterMs ?? QUEUE.retryAfterMs;
+        const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+        const finished = await releaseQueueLease({
+          session,
+          hints: queueHints,
+          queue,
+          modelKey,
+          elapsedMs: Date.now() - reqT0,
+          getCredential: () => deps.getCredential(),
+          fetchImpl: gatewayFetch,
+          log,
+        });
+        trace('queue-finish', { ok: finished, ms: Date.now() - reqT0 });
+        trace('queue-give-up', { ms: Date.now() - reqT0, code: queueGiveUp ?? 'queue-wait-ended' });
+        await flushTrace();
+        if (headersWritten) {
+          // 200 已发出：状态码已成历史，只能以流内 error 帧表达放弃。
+          write(
+            `data: ${JSON.stringify({
+              error: {
+                message: `upstream queue did not release the request in time (retry after ${retryAfterSeconds}s)`,
+                type: 'api_error',
+                code: 'queued',
+              },
+            })}\n\n`,
+          );
+          write(SSE_DONE);
+          try {
+            if (!res.writableEnded) res.end();
+          } catch {
+            /* 已关闭 */
+          }
+        } else {
+          jsonError(
+            res,
+            503,
+            `upstream queue is full; retry after ${retryAfterSeconds}s`,
+            'api_error',
+            { 'Retry-After': String(retryAfterSeconds) },
+          );
+        }
+        return;
+      }
+
+      if (headersWritten) {
+        // 极少数路径：排队重发后拿到非排队失败，但 200 已经发出。
+        const message = `HTTP ${upstream.status}: ${safeMessage(failure.message)}`;
+        write(`data: ${JSON.stringify({ error: { message, type: 'api_error' } })}\n\n`);
+        write(SSE_DONE);
+        await flushTrace();
+        try {
+          if (!res.writableEnded) res.end();
+        } catch {
+          /* 已关闭 */
+        }
+        return;
+      }
+
       await flushTrace();
-      jsonError(res, upstream.status, safeMessage(text) || 'upstream error', 'api_error');
+      // 语义优先：分类表给出的状态码/错误类型（例如上游 400 自述
+      // "error in upstream response" → 502）比原状态码更能表达真实含义。
+      jsonError(
+        res,
+        verdict.httpStatus,
+        safeMessage(failure.message) || safeMessage(text) || 'upstream error',
+        verdict.errorType ?? 'api_error',
+      );
       return;
     }
 
     // ---- 解析上游 SSE 并转成 OpenAI SSE ------------------------------
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      // 明确禁止缓冲，保证真流式
-      'X-Accel-Buffering': 'no',
-    });
+    // 流式排队保活可能已经发过头：同一响应不能 writeHead 两次。
+    if (!headersWritten) res.writeHead(200, SSE_RESPONSE_HEADERS);
 
     // 自此时刻起，收尾由下面的 stream-end / close 监听器负责，
     // 顶部的 client-abort 观测器不再重复记账。
@@ -849,7 +1364,6 @@ export function createChatShimHandler(deps) {
       onDrop: (event) => trace('sse-dropped', { ...event, count: event.frames }),
     });
     let finished = false;
-    let clientGone = false;
     /** 上游在流中途报错；置位后不得再补正常收尾帧，否则会掩盖真实错误。 */
     let errored = false;
     /** 上游末帧给出的 token 统计（OpenAI 形态）；拿不到保持 null，不编造。 */
@@ -905,18 +1419,6 @@ export function createChatShimHandler(deps) {
       }
     });
 
-    /** 写一块；客户端断开后不再写。 */
-    const write = (text) => {
-      if (clientGone || res.writableEnded) return false;
-      try {
-        res.write(text);
-        return true;
-      } catch {
-        clientGone = true;
-        return false;
-      }
-    };
-
     /** 处理解析出的负载；返回 false 表示应停止读流。 */
     const handlePayload = (payload) => {
       const frame = parseQwenWorkFrame(payload);
@@ -938,13 +1440,22 @@ export function createChatShimHandler(deps) {
         //   503 Model catalog unavailable             —— 上游模型目录服务不可用
         // 状态码是这三者唯一的判据，因此按 `HTTP <code>: <message>` 透传。
         const status = frame.error.status;
-        // 流内 401/403：上游把鉴权失败塞进 HTTP 200 的 SSE 错误帧。
-        if (status === 401 || status === 403) invalidateCredentialOnce(status);
+        // 流内失败同样**先分类再动作**：旧逻辑只看 401/403 就清凭证，而
+        // 10605 的排队回执恰恰会伪装成 401/403 送进来——那会把「队列满」
+        // 误判成「凭证失效」，把用户登出。
+        const verdict = classifyUpstreamFailure(failureFromBody(payload, status));
+        if (verdict.invalidateCredential) invalidateCredentialOnce(status);
         const message =
           typeof status === 'number' && status > 0
             ? `HTTP ${status}: ${frame.error.message}`
             : frame.error.message;
-        write(`data: ${JSON.stringify({ error: { message, type: 'api_error' } })}\n\n`);
+        // 排队（200 已发出，状态码改不了）：至少给下游一个机器可识别的
+        // code:'queued'，告诉它「这是排队，不是内容错误」。
+        const errorFields =
+          verdict.semantic === 'queued'
+            ? { message, type: 'api_error', code: 'queued' }
+            : { message, type: 'api_error' };
+        write(`data: ${JSON.stringify({ error: errorFields })}\n\n`);
         errored = true;
         return false;
       }
@@ -1287,8 +1798,8 @@ function readBody(req, limit = 8 * 1024 * 1024) {
   });
 }
 
-/** 以 OpenAI 错误信封返回。 */
-function jsonError(res, status, message, type) {
+/** 以 OpenAI 错误信封返回。`extraHeaders` 用于 Retry-After 这类响应头。 */
+function jsonError(res, status, message, type, extraHeaders = {}) {
   if (res.writableEnded) return;
   const payload = JSON.stringify({ error: { message, type } });
   try {
@@ -1296,6 +1807,7 @@ function jsonError(res, status, message, type) {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(payload),
       'Cache-Control': 'no-store',
+      ...extraHeaders,
     });
     res.end(payload);
   } catch {
