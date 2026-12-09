@@ -93,7 +93,8 @@ test('分类表：真 401/403（无内嵌排队码）才允许失效凭证', () 
   for (const status of [401, 403]) {
     const verdict = classifyUpstreamFailure({ bodyCode: '', message: 'unauthorized', httpStatus: status });
     assert.equal(verdict.semantic, 'auth-lapsed');
-    assert.equal(verdict.httpStatus, 401);
+    // 真实状态码原样保留：403 不得被改写成 401（shim 靠它透传给客户端）。
+    assert.equal(verdict.httpStatus, status);
     assert.equal(verdict.invalidateCredential, true);
   }
 });
