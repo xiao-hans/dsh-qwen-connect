@@ -572,7 +572,7 @@ export async function qwenWorkWebStatus(deps, options = {}) {
     const total = normaliseTotal(quota);
     if (total !== undefined) status.total = total;
 
-    // ---- 额度三分支的旁路数据（分片 C）--------------------------------
+    // ---- 额度三分支的旁路数据 -----------------------------------------
     // 个人账号（total/used 为 null）时，t1 会额外读 wallets；这里只把
     // **真实值**透传给卡片：缺就是没字段，不补 0、不推总量。
     if (quota !== null && typeof quota === 'object' && typeof quota.exceeded === 'boolean') {
@@ -733,7 +733,7 @@ function firstFinite(...candidates) {
 }
 
 /**
- * 归一化钱包池（分片 C）：只保留「名称是字符串 + 余额是有限数值」的条目。
+ * 归一化钱包池：只保留「名称是字符串 + 余额是有限数值」的条目。
  *
  * 卡片会把 `daily 120 · long-term 1,800` 这种文案直接拼出来，所以这里既
  * 做形状防御（宿主数据/版本不一致时不要让卡片白屏），又不改数值——

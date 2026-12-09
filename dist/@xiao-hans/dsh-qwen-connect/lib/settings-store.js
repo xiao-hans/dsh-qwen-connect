@@ -27,7 +27,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-/** 目录名，与同族插件 `~/.dsh/profiles/<p>/.dsh-qoder-connect` 同惯例。 */
+/** 目录名，沿用 `~/.dsh/profiles/<p>/.dsh-qoder-connect` 的既有惯例。 */
 const DATA_DIR_NAME = '.dsh-qwen-connect';
 const SETTINGS_FILE_NAME = 'settings.json';
 /** 宿主 profile 的判据文件（仓库自身只有 cordis.patch.yml，不是 profile）。 */

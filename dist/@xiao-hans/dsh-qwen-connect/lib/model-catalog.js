@@ -209,7 +209,10 @@ export function normalizeUpstreamModel(raw) {
     // context_config 缺失才用实测保守值（见 models.js MAX_INPUT_TOKENS 的实测记录）。
     contextWindow: defaultWindow ?? (windows.length > 0 ? windows[windows.length - 1] : MAX_INPUT_TOKENS),
     availableContextWindows: windows.length > 0 ? windows : [MAX_INPUT_TOKENS],
-    maxTokens: MAX_OUTPUT_TOKENS,
+    // 逐模型输出上限：上游 catalog 逐条下发时直接采信
+    // （`max_output_tokens` / `maxOutputTokens` 两形态）；缺失或非法时
+    // 回退 MAX_OUTPUT_TOKENS，绝不编造；上游开始下发即自动生效，无需改代码。
+    maxTokens: positiveNumber(raw.max_output_tokens) ?? positiveNumber(raw.maxOutputTokens) ?? MAX_OUTPUT_TOKENS,
     ...(raw.is_default === true ? { isDefault: true } : {}),
     ...(raw.is_new === true ? { isNew: true } : {}),
     ...(Array.isArray(raw.tags) && raw.tags.includes('is_recommend') ? { isRecommended: true } : {}),

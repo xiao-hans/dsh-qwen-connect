@@ -358,7 +358,7 @@ export async function getAccountContext(opts = {}) {
 /**
  * 把概览对象归一化成额度形状（纯函数，供 `fetchQuota` 与单测共用）。
  *
- * 分片 C 新增字段（只增不改）：`pools` / `runsOutAt` / `runsOut` 原样透传
+ * 额度旁路字段（只增不改）：`pools` / `runsOutAt` / `runsOut` 原样透传
  * account-context 旁路读到的钱包结果，缺失即 null——**不补 0、不估算**。
  *
  * @param {any} overview `getAccountContext()` 的产物
