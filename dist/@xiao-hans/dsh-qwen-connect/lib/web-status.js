@@ -4,7 +4,11 @@
  *
  * 安全边界（不可退让）：
  *  1. 只接受环回请求；POST 必须带非空且为环回的 Origin，GET 无 Origin 时
- *     必须带 `Sec-Fetch-Site: same-origin`（见 `webOriginGuard`）。
+ *     必须带 `Sec-Fetch-Site: same-origin`（见 `webOriginGuard`）。唯一例外是
+ *     DSH Desktop 主进程转发过来的请求（`dsh-app://app` 页面 → 宿主环回
+ *     webserver），转发层会删掉 Origin 与 Sec-Fetch-Site，故按
+ *     `isDesktopForwarded` 的签名放行；浏览器自身发出的请求永远带
+ *     Sec-Fetch-Site，不会命中该例外。
  *  2. **绝不下发 token / refresh_token / 任何凭据明文**，只下发展示用的
  *     摘要字段。诊断事件在读侧再做一次字段白名单与脱敏。
  *  3. 任何要跨越到浏览器的错误文本都先经 `safeMessage()` 脱敏。
@@ -171,6 +175,44 @@ function isLegacyLocalGet(req) {
     headerValue(req, 'sec-fetch-mode') === undefined &&
     headerValue(req, 'sec-fetch-dest') === undefined
   );
+}
+
+/**
+ * DSH Desktop 主进程转发请求的签名。
+ *
+ * 卡片跑在 DSH 渲染层，页面 origin 是自定义 scheme `dsh-app://app`；相对路径
+ * fetch 由 Electron `protocol.handle('dsh-app')` 交给主进程
+ * `forwardWebRequest()`，转发到宿主环回 webserver。该转发会**删掉**
+ * `host` / `origin` / `cookie` / `sec-fetch-site` 四个头，再把宿主认证 cookie
+ * （`dsh-auth-<name>=<value>`，由 Host 的 `authenticateWebHost()` 下发）写
+ * 回去；其余请求头原样保留。宿主 Cookie 由转发层亲手写入，是本插件能观察到
+ * 的唯一可信标记。
+ *
+ * 因此转发请求的唯一可靠特征就是「无 Origin、无 Sec-Fetch-Site」加「带
+ * dsh-auth-* 宿主 Cookie」。不依赖 Sec-Fetch-Mode/Dest：Electron 的 Node
+ * fetch 会按自己的规则补齐这两个头，形态不稳定；而宿主 Cookie 是转发层
+ * 亲手写入的，外部页面无法伪造。
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+function isDesktopForwarded(req) {
+  if (headerValue(req, 'origin') !== undefined) return false;
+  if (headerValue(req, 'sec-fetch-site') !== undefined) return false;
+  const cookie = headerValue(req, 'cookie');
+  if (cookie === undefined) return false;
+  return cookie.split(';').some((entry) => /^\s*dsh-auth-[^=;\s]+=\S+\s*$/u.test(entry));
+}
+
+/**
+ * 三个状态路由共用的可信判定：严格门禁通过，或命中旧客户端 / DSH Desktop
+ * 转发豁免。
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+export function trustedLocalRequest(req) {
+  return webOriginGuard(req) || isLegacyLocalGet(req) || isDesktopForwarded(req);
 }
 
 function forbiddenOrigin(res) {
@@ -818,7 +860,7 @@ export function qwenWorkSettingsHandler(deps) {
       json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
       return;
     }
-    if (!webOriginGuard(req)) {
+    if (!trustedLocalRequest(req)) {
       forbiddenOrigin(res);
       return;
     }
@@ -942,7 +984,7 @@ export function qwenWorkRefreshHandler(deps) {
       json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
       return;
     }
-    if (!webOriginGuard(req)) {
+    if (!trustedLocalRequest(req)) {
       forbiddenOrigin(res);
       return;
     }
@@ -1033,7 +1075,7 @@ export function qwenWorkStatusHandler(deps) {
       json(res, 403, { error: 'request-not-trusted', code: 'FORBIDDEN_ORIGIN' });
       return;
     }
-    if (!webOriginGuard(req) && !isLegacyLocalGet(req)) {
+    if (!trustedLocalRequest(req)) {
       forbiddenOrigin(res);
       return;
     }

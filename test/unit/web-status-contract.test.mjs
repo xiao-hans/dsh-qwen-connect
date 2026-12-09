@@ -9,6 +9,7 @@ import {
   qwenWorkSettingsHandler,
   registerQwenWorkStatusRoute,
   webOriginGuard,
+  trustedLocalRequest,
   safeMessage,
 } from '../../lib/web-status.js';
 import {
@@ -279,6 +280,88 @@ test('Origin 矩阵：POST 必须有环回 Origin；GET 无 Origin 必须有 sam
   );
 });
 
+/**
+ * DSH Desktop 主进程转发请求的真实头形态：渲染层页面 origin 是
+ * `dsh-app://app`，请求经 Electron `protocol.handle` 交给主进程
+ * `forwardWebRequest()` 转发到环回 webserver，该函数删掉 Origin 与
+ * Sec-Fetch-Site，再写回宿主认证 cookie（`dsh-auth-*`）。
+ */
+const desktopForwardedHeaders = (extra = {}) => ({
+  'user-agent': 'Mozilla/5.0 (Windows NT 10.0) Electron/39.0.0',
+  cookie: 'dsh-auth-abc=nonce',
+  ...extra,
+});
+
+test('Origin 矩阵：DSH Desktop 转发签名与跨站形态区分正确', () => {
+  const forwardedGet = { method: 'GET', headers: { host: '127.0.0.1', ...desktopForwardedHeaders() } };
+  const forwardedPost = { method: 'POST', headers: { host: '127.0.0.1', ...desktopForwardedHeaders() } };
+  // 转发请求本身不满足严格门禁，但应命中可信豁免。
+  assert.equal(webOriginGuard(forwardedGet), false);
+  assert.equal(trustedLocalRequest(forwardedGet), true);
+  assert.equal(trustedLocalRequest(forwardedPost), true);
+  // 多 Cookie 混排时，只要带 dsh-auth-* 即算宿主转发。
+  assert.equal(
+    trustedLocalRequest({
+      method: 'GET',
+      headers: {
+        host: '127.0.0.1',
+        ...desktopForwardedHeaders({ cookie: 'theme=dark; dsh-auth-xyz=1; lang=zh' }),
+      },
+    }),
+    true,
+  );
+  // 缺 cookie：不是转发层写回的请求，拒绝。
+  assert.equal(
+    trustedLocalRequest({
+      method: 'GET',
+      headers: {
+        host: '127.0.0.1',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0) Electron/39.0.0',
+      },
+    }),
+    false,
+  );
+  // 只有非宿主的普通 Cookie：不算转发。
+  assert.equal(
+    trustedLocalRequest({
+      method: 'GET',
+      headers: { host: '127.0.0.1', ...desktopForwardedHeaders({ cookie: 'theme=dark' }) },
+    }),
+    false,
+  );
+  // 跨站 fetch：带 sec-fetch-site，永不命中豁免。
+  assert.equal(
+    trustedLocalRequest({
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1',
+        ...desktopForwardedHeaders({ 'sec-fetch-site': 'cross-site' }),
+      },
+    }),
+    false,
+  );
+  // 带 Origin 的浏览器请求：仍然走严格门禁，不命中豁免。
+  assert.equal(
+    trustedLocalRequest({
+      method: 'GET',
+      headers: {
+        host: '127.0.0.1',
+        ...desktopForwardedHeaders({ origin: 'https://evil.example.com' }),
+      },
+    }),
+    false,
+  );
+  // 旧兼容路径与严格路径保持原判定。
+  assert.equal(trustedLocalRequest({ method: 'GET', headers: { host: '127.0.0.1' } }), true);
+  assert.equal(
+    trustedLocalRequest({
+      method: 'GET',
+      headers: { host: '127.0.0.1', 'sec-fetch-site': 'same-origin' },
+    }),
+    true,
+  );
+});
+
 test('状态路由：浏览器形 GET 无 Origin/无 same-origin 返回 403', async () => {
   const handler = qwenWorkStatusHandler(baseDeps());
   await withServer(handler, async (port) => {
@@ -297,6 +380,44 @@ test('状态路由：浏览器形 GET 无 Origin/无 same-origin 返回 403', as
       headers: { 'user-agent': 'Mozilla/5.0', origin: 'https://evil.example.com' },
     });
     assert.equal(evil.status, 403);
+  });
+});
+
+test('状态路由：DSH Desktop 转发 GET 放行（回归：卡片 HTTP 403）', async () => {
+  const handler = qwenWorkStatusHandler(baseDeps());
+  await withServer(handler, async (port) => {
+    const forwarded = await rawRequest(port, { headers: desktopForwardedHeaders() });
+    assert.equal(forwarded.status, 200);
+    assert.equal(JSON.parse(forwarded.text).provider, 'qwenwork');
+
+    // 同形态但缺 cookie 的请求不是转发层产物，仍然 403。
+    const noCookieHeaders = desktopForwardedHeaders();
+    delete noCookieHeaders.cookie;
+    const noCookie = await rawRequest(port, { headers: noCookieHeaders });
+    assert.equal(noCookie.status, 403);
+  });
+});
+
+test('/refresh：DSH Desktop 转发 POST 不再被来源门禁拒绝', async () => {
+  const deps = baseDeps({
+    ctxId: 'ctx-forwarded',
+    statusCache: createStatusCache({ now: () => 1_000 }),
+    refreshCatalog: async () => {},
+    invalidateStatus: () => {},
+  });
+  const handler = qwenWorkRefreshHandler(deps);
+  await withServer(handler, async (port) => {
+    const body = JSON.stringify({ targets: ['catalog'] });
+    const forwarded = await rawRequest(port, {
+      method: 'POST',
+      headers: {
+        ...desktopForwardedHeaders({ 'content-type': 'application/json' }),
+        'content-length': String(Buffer.byteLength(body)),
+      },
+      body,
+    });
+    assert.notEqual(forwarded.status, 403);
+    assert.notEqual(JSON.parse(forwarded.text).code, 'FORBIDDEN_ORIGIN');
   });
 });
 
