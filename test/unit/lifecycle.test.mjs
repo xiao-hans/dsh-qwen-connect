@@ -283,6 +283,55 @@ test('stallGuard 开关：默认开启，显式 false 才关闭', async (t) => {
   }
 });
 
+test('stallGuard 卡片开关：写回后即时换装，状态可被 deps 读到', async (t) => {
+  const mod = await loadIndex(t);
+  if (mod === null) return;
+
+  mod.__setChatShimFactoryForTest(async () => ({
+    baseUrl: 'http://127.0.0.1:9',
+    port: 9,
+    sharedSecret: 'test-secret',
+    close: async () => {},
+  }));
+
+  const harness = createFakeCtx();
+  try {
+    mod.apply(harness.ctx, { __test: { disableCatalogWarmup: true } });
+    const state = mod.__getApplyState(harness.ctx);
+    assert.equal(harness.handlerCount('agent/turn-stopping'), 1, '默认开启');
+    assert.equal(state.deps.stallGuard().enabled, true, 'deps 必须报告实际生效状态');
+
+    // 卡片把开关切到关：监听器应立即拆除，状态立即翻转。
+    state.deps.setStallGuard(false);
+    assert.equal(harness.handlerCount('agent/turn-stopping'), 0, '切换后监听必须立即拆除');
+    assert.equal(state.deps.stallGuard().enabled, false, '状态读数必须翻转');
+
+    // 再切回开：监听器重新装上，且不会累积第二个句柄。
+    state.deps.setStallGuard(true);
+    assert.equal(harness.handlerCount('agent/turn-stopping'), 1, '切回后必须重新装配');
+    assert.equal(state.deps.stallGuard().enabled, true);
+
+    // 宿主配置显式接管时，卡片写回不得改变实际状态（按钮禁用的兜底）。
+    const managed = createFakeCtx();
+    mod.apply(managed.ctx, {
+      stallGuard: false,
+      __test: { disableCatalogWarmup: true },
+    });
+    const managedState = mod.__getApplyState(managed.ctx);
+    managedState.deps.setStallGuard(true);
+    assert.equal(managed.handlerCount('agent/turn-stopping'), 0, '宿主配置 false 时卡片写回不得开启');
+    assert.equal(managedState.deps.stallGuard().enabled, false);
+    assert.equal(managedState.deps.stallGuard().source, 'config', '接管时必须标注来源');
+
+    await harness.unload();
+    await managed.unload();
+  } finally {
+    mod.__setChatShimFactoryForTest(null);
+    resetCatalog();
+    resetModelPreferences();
+  }
+});
+
 test('apply 永不抛：provider 注册失败也降级为日志 + 清理', async (t) => {
   const mod = await loadIndex(t);
   if (mod === null) return;

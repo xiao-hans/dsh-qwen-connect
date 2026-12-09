@@ -1805,6 +1805,41 @@ window.__ModuleLoader__.load({
         );
       }
 
+      // ---- 自动续跑守卫开关 ----
+      // 与会话表现同一分区内的一行开关：服务端没透出 stallGuard（旧后端 /
+      // 宿主配置接管）就不渲染。宿主配置接管时（source==='config'）按钮
+      // 禁用并标注来源，避免「点了没反应」的观感。
+      const stallGuardInfo = v2 ? state.stallGuard : state.health?.stallGuard;
+      if (stallGuardInfo !== null && stallGuardInfo !== undefined && typeof stallGuardInfo === 'object') {
+        const guardEnabled = stallGuardInfo.enabled === true;
+        const guardManagedByHost = stallGuardInfo.source === 'config';
+        sections.push(
+          react_jsx_runtime.jsxs(
+            'div',
+            {
+              style: rowStyle,
+              children: [
+                react_jsx_runtime.jsx('span', { style: labelStyle, children: t('guardToggle') }),
+                react_jsx_runtime.jsx(
+                  'button',
+                  {
+                    type: 'button',
+                    'aria-pressed': guardEnabled ? 'true' : 'false',
+                    'aria-label': t('guardToggle'),
+                    disabled: props.busy === true || guardManagedByHost || typeof props.onStallGuard !== 'function',
+                    title: guardManagedByHost ? t('guardManagedByHost') : undefined,
+                    onClick: () => props.onStallGuard(!guardEnabled),
+                    children: guardEnabled ? t('guardToggleOn') : t('guardToggleOff'),
+                  },
+                  'stall-guard-toggle',
+                ),
+              ],
+            },
+            'section-stall-guard',
+          ),
+        );
+      }
+
       // ---- 模型 ----
       const allModels = Array.isArray(state.models)
         ? state.models.filter((model) => model !== null && typeof model === 'object')
@@ -2027,6 +2062,14 @@ window.__ModuleLoader__.load({
       }
 
       /**
+       * 切换自动续跑守卫。走同一条 POST 通道（服务端有专用入口换装监听器），
+       * 成功后由强制重读拿回新状态——生效判定永远以 host 为准。
+       */
+      function toggleStallGuard(next) {
+        void save({ stallGuard: next });
+      }
+
+      /**
        * 批量偏好：一次 POST 完整 disabledModels，不做增量合并（§4.4）。
        * restore 同时清空首选，让 host 的 effectiveDefaultKey 回到上游默认。
        */
@@ -2203,6 +2246,7 @@ window.__ModuleLoader__.load({
                           onToggle: toggleModel,
                           onSetDefault: setDefaultModel,
                           onBatch: setBatchMode,
+                          onStallGuard: toggleStallGuard,
                           initialModelQuery: props.initialModelQuery,
                           initialModelFilter: props.initialModelFilter,
                         }),
@@ -2407,6 +2451,12 @@ window.__ModuleLoader__.load({
       successRate: '成功率',
       successRateNote: '最近 {window} 次中的 {count} 次',
       noRequestData: '暂无请求记录',
+      // 自动续跑守卫开关
+      guardHeading: '自动续跑',
+      guardToggle: '响应中断时自动继续',
+      guardToggleOn: '开',
+      guardToggleOff: '关',
+      guardManagedByHost: '由宿主配置管理',
       lastSnapshotAge: '显示上次快照 · {seconds} 秒前',
       requestFailed: '读取插件状态失败',
       refreshFailed: '刷新失败：{message}',
@@ -2524,6 +2574,12 @@ window.__ModuleLoader__.load({
       successRate: 'Success rate',
       successRateNote: '{count} of the last {window} requests',
       noRequestData: 'No requests recorded yet',
+      // Auto-continue guard toggle
+      guardHeading: 'Auto-continue',
+      guardToggle: 'Automatically resume interrupted responses',
+      guardToggleOn: 'On',
+      guardToggleOff: 'Off',
+      guardManagedByHost: 'Managed by host config',
       lastSnapshotAge: 'Showing last snapshot · {seconds}s ago',
       requestFailed: 'Failed to read plugin status',
       refreshFailed: 'Refresh failed: {message}',
