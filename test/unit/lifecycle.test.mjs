@@ -244,6 +244,45 @@ test('状态卡与 shim 共用同一份指标窗口', async (t) => {
   }
 });
 
+test('stallGuard 开关：默认开启，显式 false 才关闭', async (t) => {
+  const mod = await loadIndex(t);
+  if (mod === null) return;
+
+  mod.__setChatShimFactoryForTest(async () => ({
+    baseUrl: 'http://127.0.0.1:9',
+    port: 9,
+    sharedSecret: 'test-secret',
+    close: async () => {},
+  }));
+
+  const on = createFakeCtx();
+  const off = createFakeCtx();
+  const tuned = createFakeCtx();
+  try {
+    mod.apply(on.ctx, { __test: { disableCatalogWarmup: true } });
+    assert.equal(on.handlerCount('agent/turn-stopping'), 1, '默认必须装配守卫');
+
+    mod.apply(off.ctx, { stallGuard: false, __test: { disableCatalogWarmup: true } });
+    assert.equal(off.handlerCount('agent/turn-stopping'), 0, '关闭后不得注册续跑钩子');
+    assert.equal(off.handlerCount('session/event'), 0, '关闭后也不得订阅会话事件');
+
+    // 对象形态（含非法上限）仍视为开启：只有显式 false 才关。
+    mod.apply(tuned.ctx, {
+      stallGuard: { maxContinues: -1 },
+      __test: { disableCatalogWarmup: true },
+    });
+    assert.equal(tuned.handlerCount('agent/turn-stopping'), 1, '对象形态默认仍是开启');
+
+    await on.unload();
+    await off.unload();
+    await tuned.unload();
+  } finally {
+    mod.__setChatShimFactoryForTest(null);
+    resetCatalog();
+    resetModelPreferences();
+  }
+});
+
 test('apply 永不抛：provider 注册失败也降级为日志 + 清理', async (t) => {
   const mod = await loadIndex(t);
   if (mod === null) return;

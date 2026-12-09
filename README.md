@@ -266,6 +266,16 @@ JSON 就拆连接」的真实 socket 用例，验证它不再悬挂且一定留�
 回归测试：`node --import ./tmp/with-dsh-sdk.mjs --test test/unit/stall-guard-stop.test.mjs`。
 判定口径本身（哪些正文算半途停止）由 `test/unit/stall-guard.test.mjs` 锁定。
 
+开关与调参（默认开启）：
+
+| 配置 | 效果 |
+|---|---|
+| 不写 `stallGuard` | 守卫开启，单轮上限 `MAX_AUTO_CONTINUES = 2` |
+| `stallGuard: false` | 完全关闭：不注册 `agent/turn-stopping` 与 `session/event` 监听 |
+| `stallGuard: { maxContinues: n }` | 开启并把单轮续跑上限改为非负整数 `n`（0 = 判定后立即放弃） |
+
+关闭形态由 `test/unit/lifecycle.test.mjs` 的「stallGuard 开关」用例锁定。
+
 ## 非 Windows 凭据
 
 Windows 上默认仍读 `%APPDATA%\QwenWorkCN` 的 DPAPI 加密凭据。没有 DPAPI 的系统
