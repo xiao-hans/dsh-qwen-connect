@@ -20,7 +20,7 @@
 
 1. **`lib/index.js` 的 `apply()` 永远不许抛异常。** 抛出会触发 DSH 红色「插件加载失败」横幅，连设置卡片一起消失，用户无从排查。所有失败必须降级成显式状态 + `QwenAuthError` 之类的可读错误。
 2. **凭证解密只走 `lib/credentials-seam.js` 这一道缝。** 任何地方不得重新实现 DPAPI / AES-256-GCM / `auth-v2.dat` 解析。凭证由每次请求实时从本机 App 数据目录取，**插件自身绝不落盘、绝不缓存进 DSH**。
-3. **凭证绝不进浏览器。** `lib/web-status.js` 只接受 loopback（Host 为 127.0.0.1 / localhost / [::1]）且 Origin 非空并同为 loopback（DNS-rebinding 防护）；任何响应发出前必须脱敏 `eyJ...` / `Bearer xxx` / `token=...` 与 JWT。
+3. **凭证绝不进浏览器。** `lib/web-status.js` 只接受 loopback（Host 为 127.0.0.1 / localhost / [::1]）且 Origin 非空并同为 loopback（DNS-rebinding 防护）。唯一例外：DSH Desktop 主进程转发来的请求（`dsh-app://app` 页面经 `protocol.handle` → `forwardWebRequest`，转发层会删掉 Origin 与 Sec-Fetch-Site），按 `trustedLocalRequest` 中的 `isDesktopForwarded` 签名放行；浏览器自己发的请求一定带 Sec-Fetch-Site，不会命中该例外。任何响应发出前必须脱敏 `eyJ...` / `Bearer xxx` / `token=...` 与 JWT。
 4. **绝不编造数字。** 上游返回 null 就保持字段缺失，禁止 `Number(null) → 0` 这类「看起来合理」的兜底污染计费与用量。
 5. **真实付费探针不许自动跑。** `test/tools/live-check.mjs`（脚本逻辑）以及 `tools/{live-chat-e2e,toolcall-e2e,usage-e2e,t7-e2e-chat,captain-e2e-chat,seam-live-check}.mjs` 会消耗账号真实额度。**只有用户明确要求时才可执行**，普通验证用单测 + 静态检查。`package.json` 的 `probe:live` / `probe:live:refresh` 已指向 `test/tools/live-check.mjs`，路径可由 §7 的纯静态断言核验，**断言不等于执行探针**。
 6. **`research/` 下禁止出现 `test-*.mjs` 命名。** 只用 `probe-` / `diag-` / `find-` / `dump-` / `check-` 前缀。原因：`verify-all.mjs` 用**不带参数的** `node --test` 扫全仓库，会把 `research/test-*.mjs` 当单测自动跑，而那些脚本会真调 API 花额度。这条由 `tools/verify-all.mjs` 内的守卫强制。
