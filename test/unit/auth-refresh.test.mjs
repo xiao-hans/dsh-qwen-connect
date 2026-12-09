@@ -257,7 +257,7 @@ test('error objects never contain token plaintext', async () => {
   }
 });
 
-// ── 分片 E：并发防护 / 提前刷新 / 磁盘较新 / 拒绝冷却 / 写盘重试 ───────────────
+// ── 并发防护 / 提前刷新 / 磁盘较新 / 拒绝冷却 / 写盘重试 ───────────────
 
 test('concurrent getValidToken calls share a single refresh POST', async () => {
   resetRefreshGuard();

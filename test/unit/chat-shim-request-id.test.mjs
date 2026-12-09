@@ -1,7 +1,7 @@
-// 分片 G 回归：签名推理请求必须带 `X-Request-Id`，且与 trace 的 requestId、
+// 签名推理请求必须带 `X-Request-Id`，且与 trace 的 requestId、
 // 请求体 request_id（= request_set_id）同值。
 //
-// 背景：参考包 qoder 对每个网关调用都带一个全新的 `X-Request-Id`（缺它等于
+// 背景：每个网关调用都要带一个全新的 `X-Request-Id`（缺它等于
 // 「无客户端自述」）。本插件的签名请求头由 WASM 产出、不可改，因此在
 // chat-shim 提交 fetch 时叠加该头；值复用本请求既有的 requestId，让上游侧
 // 可以把这一单与我们的 trace 对上。

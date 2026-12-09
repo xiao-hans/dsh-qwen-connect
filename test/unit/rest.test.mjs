@@ -28,7 +28,7 @@ test('request headers match App 1.0.5 measured values', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 分片 G：客户端自述头 X-Request-Id（参考包 qoder 的 qwenworkClientHeaders：
+// 客户端自述头 X-Request-Id（
 // 每个网关调用都带一个新 randomUUID，缺它等于无客户端自述）
 // ---------------------------------------------------------------------------
 
@@ -196,10 +196,8 @@ test('fetchAccountOverview throws original error when everything fails', async (
 });
 
 // ---------------------------------------------------------------------------
-// 分片 C：钱包（wallets）旁路 —— null 额度分支的数据来源
+// 钱包（wallets）旁路 —— null 额度分支的数据来源
 // ---------------------------------------------------------------------------
-// 端点/字段名以参考包 qoder index.mjs 源码为准（walletsPath + walletPools +
-// nextLapse），不是推断值。
 
 const WALLETS_ENVELOPE = {
   code: 'ok',

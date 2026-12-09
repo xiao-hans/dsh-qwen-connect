@@ -1,5 +1,5 @@
 /**
- * 额度三分支（分片 D）：渲染层的分支选择与文案。
+ * 额度三分支：渲染层的分支选择与文案。
  *
  * `lib/client.js` 是浏览器侧的 `window.__ModuleLoader__.load({ factory })`
  * 包装，不是 ESM。这里造一个最小的 loader 桩把它加载进来，再从

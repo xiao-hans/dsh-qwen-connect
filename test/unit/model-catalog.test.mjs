@@ -124,8 +124,8 @@ test('normalizeUpstreamModel：price_factor 为 0 才是真免费', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 分片 H1：逐模型输出上限学习（上游 catalog 下发时采信，学不到回退 32000）
-// 实测 payload（2026-11-18）不携带输出字段，因此学习路径用合成条目验证；
+// 逐模型输出上限（上游 catalog 下发时采信，缺失回退 32000）
+// 实测 payload（2026-11-18）不携带输出字段，因此采信路径用合成条目验证；
 // 回退路径就是上面真实条目的 `maxTokens === MAX_OUTPUT_TOKENS` 断言。
 // ---------------------------------------------------------------------------
 
@@ -145,7 +145,7 @@ test('normalizeUpstreamModel：别名 maxOutputTokens 同样采信，优先级�
 test('normalizeUpstreamModel：非法上限（0/负数/非有限/字符串）回退 32000，不抛', () => {
   for (const bad of [0, -1, Number.POSITIVE_INFINITY, Number.NaN, '131072', null]) {
     const info = normalizeUpstreamModel({ key: 'm', max_output_tokens: bad });
-    assert.equal(info.maxTokens, MAX_OUTPUT_TOKENS, `值 ${String(bad)} 必须回退实测兑底`);
+    assert.equal(info.maxTokens, MAX_OUTPUT_TOKENS, `值 ${String(bad)} 必须回退兜底`);
   }
 });
 

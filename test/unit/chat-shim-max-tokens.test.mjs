@@ -1,8 +1,8 @@
-// 分片 H1 回归：输出上限（parameters.max_tokens）的取值来源。
+// 输出上限（parameters.max_tokens）的取值来源。
 //
 // 约定：
-//   1) 目录学得到逐模型上限（catalog 条目带合法正数 maxTokens）→ 用学到的值；
-//   2) 学不到（条目无 maxTokens / 非法）→ buildInferBody 回退实测兜底 32000；
+// 1) 目录带逐模型上限（catalog 条目带合法正数 maxTokens）→ 用该值；
+// 2) 缺失（条目无 maxTokens / 非法）→ buildInferBody 回退兜底 32000；
 //   3) 无论哪种，`parameters.max_tokens` 都**显式发送**——这本身就是
 //      「pro 长输入挂起」的护栏（见 docs/已知上游边界.md §1），不得移除。
 //
@@ -81,7 +81,7 @@ async function post(harness, model) {
   await res.text();
 }
 
-test('目录学到逐模型上限时，parameters.max_tokens 用学到的值', { timeout: 15000 }, async (t) => {
+test('目录带逐模型上限时，parameters.max_tokens 用该值', { timeout: 15000 }, async (t) => {
   setActiveCatalog(
     [
       {
@@ -101,10 +101,10 @@ test('目录学到逐模型上限时，parameters.max_tokens 用学到的值', {
 
   assert.equal(harness.inferBodies.length, 1);
   const body = JSON.parse(harness.inferBodies[0]);
-  assert.equal(body.parameters.max_tokens, 131072, '必须采用 catalog 学到的逐模型上限');
+  assert.equal(body.parameters.max_tokens, 131072, '必须采用 catalog 声明的逐模型上限');
 });
 
-test('学不到上限时回退 32000，且 max_tokens 仍然显式发送', { timeout: 15000 }, async (t) => {
+test('上限缺失时回退 32000，且 max_tokens 仍然显式发送', { timeout: 15000 }, async (t) => {
   setActiveCatalog([{ id: 'flash', shortName: '标准', contextWindow: 1_000_000 }], {
     fetchedAt: '2026-12-09T00:00:00.000Z',
   });
