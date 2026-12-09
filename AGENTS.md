@@ -12,7 +12,7 @@
 - 上游 = 千问办公 App（本机安装，随版本自更新）+ 其内置 `@qoder-ai/qoder-agent-sdk` 的混淆产物 + 签名 WASM。**上游不是我能控制的仓库，它的每次升级都可能改变本插件的行为。**
 - 下游 = DSH profile（`cordis` / `dsh-llm` / `dsh-settings` / `@earendil-works/pi-ai` 等 peer 依赖）与浏览器侧设置卡片。
 - 兄弟仓库：`pi-provider-qwenwork`（同一推理链路，面向 Pi 编码代理，位于同级目录 `../pi-provider-qwenwork`）。两者共享凭证/签名思路，**改协议层要检查兄弟仓库是否需要同步**。参考实现：`dsh-qoder-connect`（同 DSH 生态的另一 provider 插件）在「动态目录 → 选择器刷新」上比本插件完整，见 §7 DoD 与记忆笔记 `main/dsh-workspace/gotchas/plugin-dev-gotchas.md`。
-- 远端：`origin`/`github` → `github-personal:xiao-hans/dsh-qwen-connect`；`gitee` → `gitee-personal:han-xiaos-whisper/dsh-qwen-connect`；默认分支 `main`。当前版本 0.2.9。
+- 远端：`origin`/`github` → `github-personal:xiao-hans/dsh-qwen-connect`；`gitee` → `gitee-personal:han-xiaos-whisper/dsh-qwen-connect`；默认分支 `main`。当前版本 0.3.0（上游协议对齐 + 指标/守卫开关）。
 
 ## 2. 硬性边界与红线
 
