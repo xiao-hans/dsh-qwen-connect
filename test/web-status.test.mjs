@@ -568,7 +568,7 @@ test('registerQwenWorkStatusRoute：只在提供 setPreferences 时挂 settings 
   assert.equal(mounts.some((r) => r.path === QWENWORK_SETTINGS_PATH), true, '有首选项注入才注册写回端点');
 });
 
-// ------------------------------------------------- 分片 C：额度三分支的数据透传
+// ------------------------------------------------- 额度三分支的数据透传
 
 const FREE_ACCOUNT = {
   user: { name: 'Test User', username: 'testuser01' },

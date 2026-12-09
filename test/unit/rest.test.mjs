@@ -27,6 +27,46 @@ test('request headers match App 1.0.5 measured values', () => {
   assert.equal(h['x-qwenwork-channel'], 'stable');
 });
 
+// ---------------------------------------------------------------------------
+// 客户端自述头 X-Request-Id（
+// 每个网关调用都带一个新 randomUUID，缺它等于无客户端自述）
+// ---------------------------------------------------------------------------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 记录每次 fetch 的 headers，返回固定 JSON 响应。 */
+function recordingFetch(seen) {
+  return async (_url, init) => {
+    seen.push(init?.headers ?? {});
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+}
+
+test('buildHeaders 自带 X-Request-Id（UUID），显式传入则原样使用', () => {
+  const auto = buildHeaders('TOK', 'win32', 'x64');
+  assert.match(auto['x-request-id'], UUID_RE);
+  const fixed = buildHeaders('TOK', 'win32', 'x64', '4f9f3c2e-0000-4000-8000-000000000000');
+  assert.equal(fixed['x-request-id'], '4f9f3c2e-0000-4000-8000-000000000000');
+  // 旧调用形态（三个参数）仍可用：缺省平台/架构之外不多要求任何参数
+  assert.match(buildHeaders('TOK')['x-request-id'], UUID_RE);
+});
+
+test('apiGet：连续两次请求的 X-Request-Id 不同且为 UUID 形态', async () => {
+  const seen = [];
+  const fetchImpl = recordingFetch(seen);
+  await apiGet('/x', 'T', { fetchImpl });
+  await apiGet('/x', 'T', { fetchImpl });
+  assert.equal(seen.length, 2);
+  for (const headers of seen) assert.match(headers['x-request-id'], UUID_RE);
+  assert.notEqual(seen[0]['x-request-id'], seen[1]['x-request-id'], '两次请求不得复用同一个 X-Request-Id');
+});
+
+test('apiGet：显式 requestId 透传到请求头（便于与调用方 trace 对齐）', async () => {
+  const seen = [];
+  await apiGet('/x', 'T', { fetchImpl: recordingFetch(seen), requestId: 'trace-abc-123' });
+  assert.equal(seen[0]['x-request-id'], 'trace-abc-123');
+});
+
 test('endpoint constants match the probe report', () => {
   assert.equal(ENDPOINTS.quotaUsage, '/api/v2/quota/usage');
   assert.equal(ENDPOINTS.userPlan, '/api/v2/user/plan');
@@ -156,10 +196,8 @@ test('fetchAccountOverview throws original error when everything fails', async (
 });
 
 // ---------------------------------------------------------------------------
-// 分片 C：钱包（wallets）旁路 —— null 额度分支的数据来源
+// 钱包（wallets）旁路 —— null 额度分支的数据来源
 // ---------------------------------------------------------------------------
-// 端点/字段名以参考包 qoder index.mjs 源码为准（walletsPath + walletPools +
-// nextLapse），不是推断值。
 
 const WALLETS_ENVELOPE = {
   code: 'ok',
