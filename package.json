@@ -1,7 +1,7 @@
 {
   "name": "@xiao-hans/dsh-qwen-connect",
   "displayName": "DSH Qwen Work Connect",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "type": "module",
   "description": "DSH 插件：复用 QwenWorkCN（千问办公）桌面 App 登录态，零配置接入 DSH",
   "icon": "./icon.svg",
@@ -25,11 +25,21 @@
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
     "./credentials": "./lib/credentials.js",
+    "./credentials-seam": "./lib/credentials-seam.js",
+    "./credential-store": "./lib/credential-store.js",
+    "./device-auth": "./lib/device-auth.js",
+    "./endpoint": "./lib/endpoint.js",
     "./rest": "./lib/rest.js",
     "./errors": "./lib/errors.js",
+    "./models": "./lib/models.js",
     "./sites": "./lib/sites.js",
     "./site-auth": "./lib/site-auth.js",
+    "./site-headers": "./lib/site-headers.js",
     "./site-runtime": "./lib/site-runtime.js",
+    "./signer-session": "./lib/signer-session.js",
+    "./signer-shim": "./lib/signer-shim.js",
+    "./chat-shim": "./lib/chat-shim.js",
+    "./sse": "./lib/sse.js",
     "./maas-adapter": "./lib/maas-adapter.js",
     "./maas-catalog": "./lib/maas-catalog.js",
     "./maas-drivers": "./lib/maas-drivers.js",
@@ -95,6 +105,9 @@
     "react": "^18.2.0 || ^19.0.0"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-attachment": {
       "optional": true
     },
@@ -102,6 +115,9 @@
       "optional": true
     },
     "@deepseek-ai/dsh-host-webserver": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-llm": {
       "optional": true
     },
     "@deepseek-ai/dsh-llm-pi-ai": {
