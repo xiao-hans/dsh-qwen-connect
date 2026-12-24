@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "千问办公连接 (QwenWork Connect)",
+    "description": "默认复用本机千问办公桌面应用登录态，同时支持浏览器跳转登录、企业版专属域名登录、PAT 登录、个人/企业多身份热切换，以及国内版 .cn / 国际版 .ai 双站点原生 MaaS 四协议直连。",
+    "detail": "docs/DETAIL.md"
+  }
+}

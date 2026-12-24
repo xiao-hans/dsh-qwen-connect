@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "QwenWork Connect",
+    "description": "Reuses your local QwenWorkCN desktop app sign-in when available, and also supports browser PKCE login, enterprise custom domain login, PAT login, multi-identity switching, and native MaaS multi-protocol streaming for both CN (.cn) and Global (.ai) sites.",
+    "detail": "docs/DETAIL.md"
+  }
+}
