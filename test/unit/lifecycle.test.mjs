@@ -172,6 +172,7 @@ test('apply 生命周期：两次装配 + 卸载后监听归零、shim 只 close
     assert.equal(harness.adapters.length, 1, 'adapter 注册幂等：同一 provider 只留一份');
     assert.equal(harness.directories.length, 2, '应注册国内版与国际版两个目录项');
     assert.ok(harness.routes.some((route) => route.path.endsWith('/status')));
+    assert.ok(harness.routes.every((route) => route.auth === 'required'), '所有路由均须声明 auth: required');
     assert.equal(mod.__lifecycleStats().shimUsers, 0, '原生 MaaS 模式不再自动启动 loopback shim');
     assert.equal(typeof first.deps.forSite, 'function', '必须提供按站点分发器 forSite');
 

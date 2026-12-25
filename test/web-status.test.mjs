@@ -53,9 +53,13 @@ function makeDeps() {
   };
 }
 
+/** 测试默认模拟 DSH 宿主已准入的 owner Peer。 */
+const OWNER_PEER = { principal: { kind: 'owner' } };
+
 /** 挂一个只跑该 handler 的裸 server，把 base URL 与 port 一并交给用例。 */
-async function withServer(handler, fn) {
-  const server = createServer(handler);
+async function withServer(handler, fn, options = {}) {
+  const peer = Object.hasOwn(options, 'peer') ? options.peer : OWNER_PEER;
+  const server = createServer((req, res) => handler(req, res, peer));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   try {
@@ -104,38 +108,95 @@ test('originIsLoopback：无 Origin 放行，外部 Origin 拒绝', () => {
 
 // ---------------------------------------------------------------- 路由
 
-test('非环回 Host 的请求被 403 拒绝', async () => {
+test('无 peer 且无宿主 connection 时默认拒绝（403 HOST_ADMISSION_REQUIRED），即使带环回与 dsh-auth Cookie', async () => {
   const handler = qwenWorkStatusHandler({
     getAccountContext: async () => ({ user: { nickname: 'tester' }, quota: { remaining: 2100 } }),
     tokenAvailable: async () => true,
     models: () => [],
     provider: 'qwenwork',
   });
-  await withServer(handler, async ({ port }) => {
-    // 模拟 DNS-rebinding：连的是 127.0.0.1，但 Host 头是攻击者域名
-    const res = await rawRequest(port, { headers: { host: 'evil.example.com' } });
-    assert.equal(res.status, 403, '外部 Host 必须被拒');
-    assert.equal(JSON.parse(res.text).error, 'request-not-trusted');
-
-    // 对照组：环回 Host 应当放行
-    const ok = await rawRequest(port, { headers: { host: '127.0.0.1' } });
-    assert.equal(ok.status, 200, '环回 Host 必须放行');
-  });
+  await withServer(
+    handler,
+    async ({ port }) => {
+      const res = await rawRequest(port, {
+        headers: {
+          host: '127.0.0.1',
+          origin: 'http://127.0.0.1',
+          'sec-fetch-site': 'same-origin',
+          cookie: 'dsh-auth-abc=secret',
+        },
+      });
+      assert.equal(res.status, 403);
+      const body = JSON.parse(res.text);
+      assert.equal(body.error, 'request-not-trusted');
+      assert.equal(body.code, 'HOST_ADMISSION_REQUIRED');
+    },
+    { peer: undefined },
+  );
 });
 
-test('非环回 Origin 的浏览器请求被 403 拒绝', async () => {
+test('非 owner peer（guest / anonymous / 空对象 / null）一律 403 FORBIDDEN_PEER', async () => {
   const handler = qwenWorkStatusHandler({
     getAccountContext: async () => ({ user: { nickname: 'tester' } }),
     tokenAvailable: async () => true,
     models: () => [],
     provider: 'qwenwork',
   });
-  await withServer(handler, async ({ port }) => {
-    const res = await rawRequest(port, {
-      headers: { host: '127.0.0.1', origin: 'https://evil.example.com' },
-    });
-    assert.equal(res.status, 403, '外部 Origin 必须被拒');
-  });
+  for (const peer of [{ principal: { kind: 'guest' } }, { principal: { kind: 'anonymous' } }, {}, null]) {
+    await withServer(
+      handler,
+      async ({ port }) => {
+        const res = await rawRequest(port, { headers: { host: '127.0.0.1' } });
+        assert.equal(res.status, 403);
+        assert.equal(JSON.parse(res.text).code, 'FORBIDDEN_PEER');
+      },
+      { peer },
+    );
+  }
+});
+
+test('无 peer 时回落宿主 connection.admit / requestRejection（含拒绝状态码与异常 fail-closed）', async () => {
+  const base = {
+    getAccountContext: async () => ({ user: { nickname: 'tester' } }),
+    tokenAvailable: async () => true,
+    models: () => [],
+    provider: 'qwenwork',
+  };
+  const admitCases = [
+    { name: 'admit owner 放行', admit: () => ({ peer: OWNER_PEER }), expectStatus: 200 },
+    { name: 'admit guest 拒绝', admit: () => ({ peer: { principal: { kind: 'guest' } } }), expectStatus: 403 },
+    { name: 'admit 401', admit: () => ({ rejection: 401 }), expectStatus: 401 },
+    { name: 'admit 503', admit: () => ({ rejection: 503 }), expectStatus: 503 },
+    { name: 'admit 抛错 fail-closed', admit: () => { throw new Error('boom'); }, expectStatus: 403 },
+  ];
+  for (const c of admitCases) {
+    const handler = qwenWorkStatusHandler(base, { connection: { admit: c.admit } });
+    await withServer(
+      handler,
+      async ({ port }) => {
+        const res = await rawRequest(port, { headers: { host: '127.0.0.1' } });
+        assert.equal(res.status, c.expectStatus, c.name);
+      },
+      { peer: undefined },
+    );
+  }
+
+  const reqRejCases = [
+    { name: 'requestRejection 放行', requestRejection: () => undefined, expectStatus: 200 },
+    { name: 'requestRejection 401', requestRejection: () => 401, expectStatus: 401 },
+    { name: 'requestRejection 抛错 fail-closed', requestRejection: () => { throw new Error('boom'); }, expectStatus: 403 },
+  ];
+  for (const c of reqRejCases) {
+    const handler = qwenWorkStatusHandler(base, { connection: { requestRejection: c.requestRejection } });
+    await withServer(
+      handler,
+      async ({ port }) => {
+        const res = await rawRequest(port, { headers: { host: '127.0.0.1' } });
+        assert.equal(res.status, c.expectStatus, c.name);
+      },
+      { peer: undefined },
+    );
+  }
 });
 
 test('非 GET 方法被 405 拒绝', async () => {
@@ -376,9 +437,9 @@ test('entitlements：登录失败时不产生任何条目', async () => {
 
 // ---------------------------------------------------------------- 路由挂载的健壮性
 
-test('registerQwenWorkStatusRoute：有 effect 时经 effect 注册（可随插件卸载）', () => {
+test('registerQwenWorkStatusRoute：有 effect 时经 effect 注册（可随插件卸载且声明 auth: required）', () => {
   let effectUsed = false;
-  let mounted = null;
+  const mounts = [];
   registerQwenWorkStatusRoute(
     {
       effect(fn) {
@@ -387,7 +448,7 @@ test('registerQwenWorkStatusRoute：有 effect 时经 effect 注册（可随插�
       },
       webServer: {
         register(route) {
-          mounted = route;
+          mounts.push(route);
           return () => {};
         },
       },
@@ -395,24 +456,59 @@ test('registerQwenWorkStatusRoute：有 effect 时经 effect 注册（可随插�
     makeDeps(),
   );
   assert.equal(effectUsed, true, '应优先经 effect 注册');
-  assert.equal(mounted?.path, QWENWORK_STATUS_PATH);
+  assert.equal(mounts[mounts.length - 1]?.path, QWENWORK_STATUS_PATH);
+  assert.ok(mounts.every((r) => r.auth === 'required'), '所有路由均须声明 auth: required');
 });
 
-test('registerQwenWorkStatusRoute：无 effect 时降级为直接挂载（路由仍可用）', () => {
-  let mounted = null;
+test('registerQwenWorkStatusRoute：无 effect 时降级为直接挂载（路由仍可用且声明 auth: required）', () => {
+  const mounts = [];
   registerQwenWorkStatusRoute(
     {
       // 没有 effect —— 版本差异或精简环境
       webServer: {
         register(route) {
-          mounted = route;
+          mounts.push(route);
           return () => {};
         },
       },
     },
     makeDeps(),
   );
-  assert.equal(mounted?.path, QWENWORK_STATUS_PATH, '降级路径也必须挂上路由——设置卡片依赖它');
+  assert.equal(mounts[mounts.length - 1]?.path, QWENWORK_STATUS_PATH, '降级路径也必须挂上路由——设置卡片依赖它');
+  assert.ok(mounts.every((r) => r.auth === 'required'), '降级挂载路径同样必须声明 auth: required');
+});
+
+test('registerQwenWorkStatusRoute：Cordis 上下文经 ctx.get(connection) 读取准入服务，不触发 ctx.connection getter', async () => {
+  let directAccess = false;
+  const mounts = [];
+  const ctx = {
+    get(name) {
+      if (name === 'connection') return { admit: () => ({ peer: OWNER_PEER }) };
+      return undefined;
+    },
+    get connection() {
+      directAccess = true;
+      throw new Error('cannot get property connection without inject');
+    },
+    webServer: {
+      register(route) {
+        mounts.push(route);
+        return () => {};
+      },
+    },
+  };
+  registerQwenWorkStatusRoute(ctx, makeDeps());
+  const statusRoute = mounts.find((r) => r.path === QWENWORK_STATUS_PATH);
+  assert.equal(statusRoute?.auth, 'required');
+  await withServer(
+    statusRoute.handler,
+    async ({ port }) => {
+      const res = await rawRequest(port, { headers: { host: '127.0.0.1' } });
+      assert.equal(res.status, 200);
+    },
+    { peer: undefined },
+  );
+  assert.equal(directAccess, false, '不得直接读取未注入的 ctx.connection getter');
 });
 
 test('registerQwenWorkStatusRoute：连 webServer 都没有时不抛异常', () => {
@@ -470,26 +566,32 @@ test('settings：defaultModel 传 null（清除选择）必须放行', async () 
   });
 });
 
-test('settings：非环回 Host 被 403 拒绝（与状态端点同闸门）', async () => {
-  await withServer(qwenWorkSettingsHandler(makeSettingsDeps()), async ({ port }) => {
-    const res = await postSettings(port, { defaultModel: 'pro' }, {
-      ...SETTINGS_HEADERS,
-      host: 'evil.example.com',
-    });
-    assert.equal(res.status, 403);
-    assert.equal(JSON.parse(res.text).error, 'request-not-trusted');
-  });
+test('settings：无 peer 且无 connection 时 403 HOST_ADMISSION_REQUIRED（与状态端点同闸门）', async () => {
+  await withServer(
+    qwenWorkSettingsHandler(makeSettingsDeps()),
+    async ({ port }) => {
+      const res = await postSettings(port, { defaultModel: 'pro' });
+      assert.equal(res.status, 403);
+      const body = JSON.parse(res.text);
+      assert.equal(body.error, 'request-not-trusted');
+      assert.equal(body.code, 'HOST_ADMISSION_REQUIRED');
+    },
+    { peer: undefined },
+  );
 });
 
-test('settings：外部 Origin 被 403 拒绝', async () => {
-  await withServer(qwenWorkSettingsHandler(makeSettingsDeps()), async ({ port }) => {
-    const res = await postSettings(port, { defaultModel: 'pro' }, {
-      ...SETTINGS_HEADERS,
-      origin: 'https://evil.example.com',
-    });
-    assert.equal(res.status, 403);
-    assert.equal(JSON.parse(res.text).error, 'request-not-trusted');
-  });
+test('settings：非 owner peer 被 403 FORBIDDEN_PEER 拒绝', async () => {
+  await withServer(
+    qwenWorkSettingsHandler(makeSettingsDeps()),
+    async ({ port }) => {
+      const res = await postSettings(port, { defaultModel: 'pro' });
+      assert.equal(res.status, 403);
+      const body = JSON.parse(res.text);
+      assert.equal(body.error, 'request-not-trusted');
+      assert.equal(body.code, 'FORBIDDEN_PEER');
+    },
+    { peer: { principal: { kind: 'guest' } } },
+  );
 });
 
 test('settings：非 POST 方法被 405 拒绝', async () => {
@@ -566,6 +668,7 @@ test('registerQwenWorkStatusRoute：只在提供 setPreferences 时挂 settings 
   mounts.length = 0;
   registerQwenWorkStatusRoute(ctx, { ...makeDeps(), setPreferences: () => ({}) });
   assert.equal(mounts.some((r) => r.path === QWENWORK_SETTINGS_PATH), true, '有首选项注入才注册写回端点');
+  assert.ok(mounts.every((r) => r.auth === 'required'), '所有路由均须声明 auth: required');
 });
 
 // ------------------------------------------------- 额度三分支的数据透传

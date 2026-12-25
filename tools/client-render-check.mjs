@@ -791,7 +791,7 @@ try {
   const hostNavHtml = server.renderToStaticMarkup(react.createElement(hostNav.Component, { size: 16 }));
   t5Check(
     '用例 17：宿主分支每个图标都有 data-host-icon',
-    missingHostIcons.length === 0 && hostNavHtml.includes('data-host-icon="link"'),
+    missingHostIcons.length === 0 && hostNavHtml.includes('data-host-icon="qwenwork"'),
     `缺少 ${JSON.stringify(missingHostIcons)}`,
   );
 } catch (error) {
@@ -932,11 +932,11 @@ try {
   const hostHtml = server.renderToStaticMarkup(
     react.createElement(hostIcon.Component, { size: 16 }),
   );
-  if (!hostHtml.includes('data-host-icon="link"')) {
+  if (!hostHtml.includes('data-host-icon="qwenwork"')) {
     console.log('  ❌ 宿主有 primitives 时图标没走宿主组件');
     failures++;
   } else {
-    console.log('  ✅ 导航图标：宿主有 primitives 时用 IconLinkOutlineMedium 同族组件');
+    console.log('  ✅ 导航图标：渲染统一的 3D-Q 单色图标（data-host-icon="qwenwork"）');
   }
 } catch (e) {
   console.log(`  ❌ 宿主图标分支检查抛异常: ${e.message}`);

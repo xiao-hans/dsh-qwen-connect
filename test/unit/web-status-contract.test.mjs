@@ -12,8 +12,8 @@ import {
   qwenWorkLogoutHandler,
   qwenWorkIdentitiesHandler,
   registerQwenWorkStatusRoute,
-  webOriginGuard,
-  trustedLocalRequest,
+  admitWebRequest,
+  authorizeWebRequest,
   safeMessage,
 } from '../../lib/web-status.js';
 import {
@@ -63,8 +63,11 @@ function rawRequest(port, { method = 'GET', path = '/', headers = {}, body } = {
   });
 }
 
-async function withServer(handler, fn) {
-  const server = createServer(handler);
+const OWNER_PEER = { principal: { kind: 'owner' } };
+
+async function withServer(handler, fn, options = {}) {
+  const peer = Object.hasOwn(options, 'peer') ? options.peer : OWNER_PEER;
+  const server = createServer((req, res) => handler(req, res, peer));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   try {
@@ -251,182 +254,167 @@ test('上游失败：staleOnErrorMs 内 200 + stale，超期后错误分级', as
   assert.ok(!('remaining' in expired), '超期后不得再返回旧额度');
 });
 
-test('Origin 矩阵：POST 必须有环回 Origin；GET 无 Origin 必须有 same-origin', () => {
-  assert.equal(
-    webOriginGuard({ method: 'POST', headers: { host: '127.0.0.1', origin: 'http://127.0.0.1' } }),
-    true,
-  );
-  assert.equal(webOriginGuard({ method: 'POST', headers: { host: '127.0.0.1' } }), false);
-  assert.equal(
-    webOriginGuard({
-      method: 'POST',
-      headers: { host: '127.0.0.1', origin: 'https://evil.example.com' },
-    }),
-    false,
-  );
-  assert.equal(
-    webOriginGuard({
-      method: 'GET',
-      headers: { host: '127.0.0.1', 'sec-fetch-site': 'same-origin' },
-    }),
-    true,
-  );
-  assert.equal(webOriginGuard({ method: 'GET', headers: { host: '127.0.0.1' } }), false);
-  assert.equal(
-    webOriginGuard({
-      method: 'GET',
-      headers: { host: '127.0.0.1', 'sec-fetch-site': 'none' },
-    }),
-    false,
-  );
-  assert.equal(
-    webOriginGuard({
-      method: 'GET',
-      headers: { host: '127.0.0.1', origin: 'https://evil.example.com' },
-    }),
-    false,
-  );
-});
-
-/**
- * DSH Desktop 主进程转发请求的真实头形态：渲染层页面 origin 是
- * `dsh-app://app`，请求经 Electron `protocol.handle` 交给主进程
- * `forwardWebRequest()` 转发到环回 webserver，该函数删掉 Origin 与
- * Sec-Fetch-Site，再写回宿主认证 cookie（`dsh-auth-*`）。
- */
 const desktopForwardedHeaders = (extra = {}) => ({
   'user-agent': 'Mozilla/5.0 (Windows NT 10.0) Electron/39.0.0',
   cookie: 'dsh-auth-abc=nonce',
   ...extra,
 });
 
-test('Origin 矩阵：DSH Desktop 转发签名与跨站形态区分正确', () => {
-  const forwardedGet = { method: 'GET', headers: { host: '127.0.0.1', ...desktopForwardedHeaders() } };
-  const forwardedPost = { method: 'POST', headers: { host: '127.0.0.1', ...desktopForwardedHeaders() } };
-  // 转发请求本身不满足严格门禁，但应命中可信豁免。
-  assert.equal(webOriginGuard(forwardedGet), false);
-  assert.equal(trustedLocalRequest(forwardedGet), true);
-  assert.equal(trustedLocalRequest(forwardedPost), true);
-  // 多 Cookie 混排时，只要带 dsh-auth-* 即算宿主转发。
-  assert.equal(
-    trustedLocalRequest({
-      method: 'GET',
-      headers: {
-        host: '127.0.0.1',
-        ...desktopForwardedHeaders({ cookie: 'theme=dark; dsh-auth-xyz=1; lang=zh' }),
-      },
-    }),
-    true,
-  );
-  // 缺 cookie：不是转发层写回的请求，拒绝。
-  assert.equal(
-    trustedLocalRequest({
-      method: 'GET',
-      headers: {
-        host: '127.0.0.1',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0) Electron/39.0.0',
-      },
-    }),
-    false,
-  );
-  // 只有非宿主的普通 Cookie：不算转发。
-  assert.equal(
-    trustedLocalRequest({
-      method: 'GET',
-      headers: { host: '127.0.0.1', ...desktopForwardedHeaders({ cookie: 'theme=dark' }) },
-    }),
-    false,
-  );
-  // 跨站 fetch：带 sec-fetch-site，永不命中豁免。
-  assert.equal(
-    trustedLocalRequest({
-      method: 'POST',
-      headers: {
-        host: '127.0.0.1',
-        ...desktopForwardedHeaders({ 'sec-fetch-site': 'cross-site' }),
-      },
-    }),
-    false,
-  );
-  // 带 Origin 的浏览器请求：仍然走严格门禁，不命中豁免。
-  assert.equal(
-    trustedLocalRequest({
-      method: 'GET',
-      headers: {
-        host: '127.0.0.1',
-        ...desktopForwardedHeaders({ origin: 'https://evil.example.com' }),
-      },
-    }),
-    false,
-  );
-  // 旧兼容路径与严格路径保持原判定。
-  assert.equal(trustedLocalRequest({ method: 'GET', headers: { host: '127.0.0.1' } }), true);
-  assert.equal(
-    trustedLocalRequest({
-      method: 'GET',
-      headers: { host: '127.0.0.1', 'sec-fetch-site': 'same-origin' },
-    }),
-    true,
-  );
-});
+test('路由准入矩阵：owner peer 放行，非 owner / 缺 connection 默认拒绝，connection.admit / requestRejection 生效', () => {
+  const spoofed = {
+    method: 'POST',
+    headers: {
+      host: '127.0.0.1',
+      origin: 'http://127.0.0.1',
+      'sec-fetch-site': 'same-origin',
+      ...desktopForwardedHeaders(),
+    },
+  };
+  assert.deepEqual(admitWebRequest(spoofed, OWNER_PEER), { ok: true });
+  assert.equal(authorizeWebRequest(spoofed, OWNER_PEER), true);
 
-test('状态路由：浏览器形 GET 无 Origin/无 same-origin 返回 403', async () => {
-  const handler = qwenWorkStatusHandler(baseDeps());
-  await withServer(handler, async (port) => {
-    const rejected = await rawRequest(port, {
-      headers: { 'user-agent': 'Mozilla/5.0' },
-    });
-    assert.equal(rejected.status, 403);
-    assert.equal(JSON.parse(rejected.text).code, 'FORBIDDEN_ORIGIN');
+  for (const peer of [{ principal: { kind: 'guest' } }, { principal: { kind: 'anonymous' } }, {}, null]) {
+    assert.deepEqual(admitWebRequest(spoofed, peer), { ok: false, status: 403, code: 'FORBIDDEN_PEER' });
+    assert.equal(authorizeWebRequest(spoofed, peer), false);
+  }
 
-    const ok = await rawRequest(port, {
-      headers: { 'user-agent': 'Mozilla/5.0', 'sec-fetch-site': 'same-origin' },
-    });
-    assert.equal(ok.status, 200);
-
-    const evil = await rawRequest(port, {
-      headers: { 'user-agent': 'Mozilla/5.0', origin: 'https://evil.example.com' },
-    });
-    assert.equal(evil.status, 403);
+  // peer === undefined 且无宿主 connection：即使带环回/Origin/dsh-auth-* Cookie 也必须默认拒绝
+  assert.deepEqual(admitWebRequest(spoofed, undefined), {
+    ok: false,
+    status: 403,
+    code: 'HOST_ADMISSION_REQUIRED',
   });
-});
+  assert.equal(authorizeWebRequest(spoofed, undefined), false);
 
-test('状态路由：DSH Desktop 转发 GET 放行（回归：卡片 HTTP 403）', async () => {
-  const handler = qwenWorkStatusHandler(baseDeps());
-  await withServer(handler, async (port) => {
-    const forwarded = await rawRequest(port, { headers: desktopForwardedHeaders() });
-    assert.equal(forwarded.status, 200);
-    assert.equal(JSON.parse(forwarded.text).provider, 'qwenwork');
-
-    // 同形态但缺 cookie 的请求不是转发层产物，仍然 403。
-    const noCookieHeaders = desktopForwardedHeaders();
-    delete noCookieHeaders.cookie;
-    const noCookie = await rawRequest(port, { headers: noCookieHeaders });
-    assert.equal(noCookie.status, 403);
+  // connection.admit 分支
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { admit: () => ({ peer: OWNER_PEER }) }), { ok: true });
+  assert.deepEqual(
+    admitWebRequest(spoofed, undefined, { admit: () => ({ peer: { principal: { kind: 'guest' } } }) }),
+    { ok: false, status: 403, code: 'FORBIDDEN_PEER' },
+  );
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { admit: () => ({ rejection: 401 }) }), {
+    ok: false,
+    status: 401,
+    code: 'HOST_ADMISSION_REJECTED',
   });
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { admit: () => ({ rejection: 403 }) }), {
+    ok: false,
+    status: 403,
+    code: 'HOST_ADMISSION_REJECTED',
+  });
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { admit: () => ({ rejection: 503 }) }), {
+    ok: false,
+    status: 503,
+    code: 'HOST_ADMISSION_REJECTED',
+  });
+  assert.deepEqual(
+    admitWebRequest(spoofed, undefined, { admit: () => { throw new Error('admit failed'); } }),
+    { ok: false, status: 403, code: 'HOST_ADMISSION_ERROR' },
+  );
+
+  // connection.requestRejection 分支
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { requestRejection: () => undefined }), { ok: true });
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { requestRejection: () => 401 }), {
+    ok: false,
+    status: 401,
+    code: 'HOST_ADMISSION_REJECTED',
+  });
+  assert.deepEqual(admitWebRequest(spoofed, undefined, { requestRejection: () => 403 }), {
+    ok: false,
+    status: 403,
+    code: 'HOST_ADMISSION_REJECTED',
+  });
+  assert.deepEqual(
+    admitWebRequest(spoofed, undefined, { requestRejection: () => { throw new Error('reject failed'); } }),
+    { ok: false, status: 403, code: 'HOST_ADMISSION_ERROR' },
+  );
 });
 
-test('/refresh：DSH Desktop 转发 POST 不再被来源门禁拒绝', async () => {
+test('状态路由：无 peer 且无 connection 返回 403 HOST_ADMISSION_REQUIRED；非 owner peer 返回 403 FORBIDDEN_PEER', async () => {
+  const handler = qwenWorkStatusHandler(baseDeps());
+  await withServer(
+    handler,
+    async (port) => {
+      const noConn = await rawRequest(port, { headers: desktopForwardedHeaders() });
+      assert.equal(noConn.status, 403);
+      assert.equal(JSON.parse(noConn.text).code, 'HOST_ADMISSION_REQUIRED');
+    },
+    { peer: undefined },
+  );
+  await withServer(
+    handler,
+    async (port) => {
+      const guest = await rawRequest(port, { headers: desktopForwardedHeaders() });
+      assert.equal(guest.status, 403);
+      assert.equal(JSON.parse(guest.text).code, 'FORBIDDEN_PEER');
+    },
+    { peer: { principal: { kind: 'guest' } } },
+  );
+});
+
+test('registerQwenWorkStatusRoute：所有路由均声明 auth: required 并通过 ctx.get(connection) 准入（/status 与 /refresh）', async () => {
+  let rejectCode = null;
+  const routes = [];
+  const ctx = {
+    get(name) {
+      if (name === 'connection') {
+        return {
+          admit: () => (rejectCode ? { rejection: rejectCode } : { peer: OWNER_PEER }),
+        };
+      }
+      return undefined;
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+  };
   const deps = baseDeps({
-    ctxId: 'ctx-forwarded',
+    ctxId: 'ctx-admit',
     statusCache: createStatusCache({ now: () => 1_000 }),
+    setPreferences: () => ({}),
     refreshCatalog: async () => {},
     invalidateStatus: () => {},
   });
-  const handler = qwenWorkRefreshHandler(deps);
-  await withServer(handler, async (port) => {
-    const body = JSON.stringify({ targets: ['catalog'] });
-    const forwarded = await rawRequest(port, {
-      method: 'POST',
-      headers: {
-        ...desktopForwardedHeaders({ 'content-type': 'application/json' }),
-        'content-length': String(Buffer.byteLength(body)),
-      },
-      body,
-    });
-    assert.notEqual(forwarded.status, 403);
-    assert.notEqual(JSON.parse(forwarded.text).code, 'FORBIDDEN_ORIGIN');
-  });
+  registerQwenWorkStatusRoute(ctx, deps);
+  assert.ok(routes.length >= 3);
+  assert.ok(routes.every((r) => r.auth === 'required'), '全部路由均须声明 auth: required');
+
+  const statusRoute = routes.find((r) => r.path === QWENWORK_STATUS_PATH);
+  const refreshRoute = routes.find((r) => r.path === QWENWORK_REFRESH_PATH);
+  await withServer(
+    statusRoute.handler,
+    async (port) => {
+      rejectCode = null;
+      assert.equal((await rawRequest(port)).status, 200);
+      rejectCode = 401;
+      assert.equal((await rawRequest(port)).status, 401);
+    },
+    { peer: undefined },
+  );
+  await withServer(
+    refreshRoute.handler,
+    async (port) => {
+      const body = JSON.stringify({ targets: ['catalog'] });
+      const headers = { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) };
+      rejectCode = null;
+      assert.equal((await rawRequest(port, { method: 'POST', path: QWENWORK_REFRESH_PATH, headers, body })).status, 200);
+      rejectCode = 403;
+      assert.equal((await rawRequest(port, { method: 'POST', path: QWENWORK_REFRESH_PATH, headers, body })).status, 403);
+    },
+    { peer: undefined },
+  );
+});
+
+test('package.json 契约：声明 engines.dsh >=0.2.3 且收紧 dsh-host-webserver peer 范围', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.engines?.dsh, '>=0.2.3');
+  assert.ok(
+    String(pkg.peerDependencies?.['@deepseek-ai/dsh-host-webserver'] ?? '').startsWith('>=0.2.3-0'),
+    'dsh-host-webserver peer 范围须从 >=0.2.3-0 起步',
+  );
 });
 
 test('/refresh：按 ctxId:target 限流，且不触发 token 刷新', async () => {
@@ -504,25 +492,28 @@ test('/refresh：按 ctxId:target 限流，且不触发 token 刷新', async () 
   assert.ok(invalidated.some((entry) => entry.key === 'account'));
 });
 
-test('/refresh：POST 无 Origin 或外部 Origin 一律 403', async () => {
+test('/refresh：无 peer 且无 connection 或非 owner peer 一律 403', async () => {
   const handler = qwenWorkRefreshHandler(baseDeps());
-  await withServer(handler, async (port) => {
-    const noOrigin = await rawRequest(port, {
-      method: 'POST',
-      path: QWENWORK_REFRESH_PATH,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ targets: ['account'] }),
-    });
-    assert.equal(noOrigin.status, 403);
-
-    const evil = await rawRequest(port, {
-      method: 'POST',
-      path: QWENWORK_REFRESH_PATH,
-      headers: { origin: 'https://evil.example.com', 'content-type': 'application/json' },
-      body: JSON.stringify({ targets: ['account'] }),
-    });
-    assert.equal(evil.status, 403);
-  });
+  const body = JSON.stringify({ targets: ['account'] });
+  const headers = { 'content-type': 'application/json' };
+  await withServer(
+    handler,
+    async (port) => {
+      const noConn = await rawRequest(port, { method: 'POST', path: QWENWORK_REFRESH_PATH, headers, body });
+      assert.equal(noConn.status, 403);
+      assert.equal(JSON.parse(noConn.text).code, 'HOST_ADMISSION_REQUIRED');
+    },
+    { peer: undefined },
+  );
+  await withServer(
+    handler,
+    async (port) => {
+      const guest = await rawRequest(port, { method: 'POST', path: QWENWORK_REFRESH_PATH, headers, body });
+      assert.equal(guest.status, 403);
+      assert.equal(JSON.parse(guest.text).code, 'FORBIDDEN_PEER');
+    },
+    { peer: { principal: { kind: 'guest' } } },
+  );
 });
 
 test('settings 成功写回后立即失效状态缓存（M7）', async () => {
@@ -596,20 +587,22 @@ test('statusCache 工厂对同一份 deps 只创建一次', async () => {
   assert.equal(factoryCalls, 1);
 });
 
-test('register 注册 status/settings/refresh，且不反向 import index.js', () => {
+test('register 注册 status/settings/refresh（均声明 auth: required），且不反向 import index.js', () => {
   const mounts = [];
   const ctx = {
     webServer: {
       register(route) {
-        mounts.push(route.path);
+        mounts.push(route);
         return () => {};
       },
     },
   };
   registerQwenWorkStatusRoute(ctx, baseDeps({ setPreferences: () => ({}) }));
-  assert.ok(mounts.includes(QWENWORK_STATUS_PATH));
-  assert.ok(mounts.includes(QWENWORK_SETTINGS_PATH));
-  assert.ok(mounts.includes(QWENWORK_REFRESH_PATH));
+  const paths = mounts.map((r) => r.path);
+  assert.ok(paths.includes(QWENWORK_STATUS_PATH));
+  assert.ok(paths.includes(QWENWORK_SETTINGS_PATH));
+  assert.ok(paths.includes(QWENWORK_REFRESH_PATH));
+  assert.ok(mounts.every((r) => r.auth === 'required'), '所有路由均须声明 auth: required');
 
   const source = readFileSync(new URL('../../lib/web-status.js', import.meta.url), 'utf8');
   assert.equal(/from\s+['"]\.\/index\.js['"]/.test(source), false, 'O2：不得反向 import index.js');
@@ -963,7 +956,17 @@ test('DSH 0.3 peer 鉴权矩阵：owner 放行，非 owner 强制 403，无 peer
     socket: { remoteAddress: '127.0.0.1' },
   };
   assert.equal(authorizeWebRequest(spoofedLoopback, { principal: { kind: 'anonymous' } }), false, '有 peer 且非 owner 时绝不回落 Cookie/Origin');
-  assert.equal(authorizeWebRequest(spoofedLoopback, undefined), true, 'peer === undefined 回落旧环回门禁');
+  assert.equal(authorizeWebRequest(spoofedLoopback, undefined), false, 'peer === undefined 且无 connection 时必须默认拒绝');
+  assert.deepEqual(admitWebRequest(spoofedLoopback, undefined), {
+    ok: false,
+    status: 403,
+    code: 'HOST_ADMISSION_REQUIRED',
+  });
+  assert.equal(
+    authorizeWebRequest(spoofedLoopback, undefined, { admit: () => ({ peer: OWNER_PEER }) }),
+    true,
+    'peer === undefined 且 connection.admit 返回 owner 时放行',
+  );
 
   // 直接用 handler 校验 3 参数 (req, res, peer) 行为 + 7 条新路由契约 + ?site=intl 分发
   const makeMockRes = () => {
@@ -1283,9 +1286,9 @@ test('回归：logout 路由返回 409 AUTH_SUPERSEDED 与 500 NOT_PERSISTED', a
   assert.equal(parsed.code, 'NOT_PERSISTED');
 });
 
-test('回归：DELETE /login/status 环回鉴权、enableDesktopReuse 500 NOT_PERSISTED 与双站点 gateway.host 隔离', async (t) => {
-  // 1) DELETE /login/status 在 peer === undefined（DSH 0.2.2 / 环回模式）放行合法环回请求，拒绝跨源请求
-  const loopbackDel = {
+test('回归：DELETE /login/status 宿主准入、enableDesktopReuse 500 NOT_PERSISTED 与双站点 gateway.host 隔离', async (t) => {
+  // 1) DELETE /login/status 严格走宿主准入：owner peer 放行，无 peer 无 connection 默认拒绝，connection.admit 返回 owner 放行
+  const delReq = {
     method: 'DELETE',
     url: '/plugins/dsh-qwen-connect/login/status?site=cn',
     socket: { remoteAddress: '127.0.0.1' },
@@ -1295,32 +1298,8 @@ test('回归：DELETE /login/status 环回鉴权、enableDesktopReuse 500 NOT_PE
       'sec-fetch-site': 'same-origin',
     },
   };
-  assert.equal(webOriginGuard(loopbackDel), true);
-  assert.equal(trustedLocalRequest(loopbackDel), true);
-
-  const sameOriginNoOriginDel = {
-    method: 'DELETE',
-    url: '/plugins/dsh-qwen-connect/login/status?site=cn',
-    socket: { remoteAddress: '127.0.0.1' },
-    headers: { host: '127.0.0.1:4193', 'sec-fetch-site': 'same-origin' },
-  };
-  assert.equal(webOriginGuard(sameOriginNoOriginDel), true);
-
-  const crossOriginDel = {
-    method: 'DELETE',
-    url: '/plugins/dsh-qwen-connect/login/status?site=cn',
-    socket: { remoteAddress: '127.0.0.1' },
-    headers: {
-      host: '127.0.0.1:4193',
-      origin: 'https://evil.example.com',
-      'sec-fetch-site': 'cross-site',
-    },
-  };
-  assert.equal(webOriginGuard(crossOriginDel), false);
-  assert.equal(trustedLocalRequest(crossOriginDel), false);
-
   let cancelled = 0;
-  const delRes = {
+  const makeMockRes = () => ({
     status: 0,
     headers: {},
     body: '',
@@ -1329,32 +1308,30 @@ test('回归：DELETE /login/status 环回鉴权、enableDesktopReuse 500 NOT_PE
     once() {},
     on() {},
     removeListener() {},
-  };
-  await qwenWorkLoginStatusHandler({
+  });
+  const delDeps = {
     siteId: 'cn',
     getLoginStatus: () => ({ phase: 'idle' }),
     cancelBrowserLogin: () => { cancelled += 1; return { phase: 'idle' }; },
-  })(loopbackDel, delRes, undefined);
-  assert.equal(delRes.status, 200);
+  };
+
+  const ownerRes = makeMockRes();
+  await qwenWorkLoginStatusHandler(delDeps)(delReq, ownerRes, OWNER_PEER);
+  assert.equal(ownerRes.status, 200);
   assert.equal(cancelled, 1);
 
-  const crossRes = {
-    status: 0,
-    headers: {},
-    body: '',
-    writeHead(s, h = {}) { this.status = s; this.headers = h; },
-    end(b) { this.body = String(b ?? ''); },
-    once() {},
-    on() {},
-    removeListener() {},
-  };
-  await qwenWorkLoginStatusHandler({
-    siteId: 'cn',
-    getLoginStatus: () => ({ phase: 'idle' }),
-    cancelBrowserLogin: () => { cancelled += 1; return { phase: 'idle' }; },
-  })(crossOriginDel, crossRes, undefined);
-  assert.equal(crossRes.status, 403);
+  const noConnRes = makeMockRes();
+  await qwenWorkLoginStatusHandler(delDeps)(delReq, noConnRes, undefined);
+  assert.equal(noConnRes.status, 403);
+  assert.equal(JSON.parse(noConnRes.body).code, 'HOST_ADMISSION_REQUIRED');
   assert.equal(cancelled, 1);
+
+  const admittedRes = makeMockRes();
+  await qwenWorkLoginStatusHandler(delDeps, {
+    connection: { admit: () => ({ peer: OWNER_PEER }) },
+  })(delReq, admittedRes, undefined);
+  assert.equal(admittedRes.status, 200);
+  assert.equal(cancelled, 2);
 
   // 2) enableDesktopReuse NOT_PERSISTED 返回 HTTP 500 并透传 applied / persisted
   const reuseRes = {

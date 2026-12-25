@@ -107,7 +107,8 @@ function makeCtx() {
     assert.ok(routePaths.includes(requiredPath), `缺少路由 ${requiredPath}`);
   }
   assert.equal(routePaths[routePaths.length - 1], '/plugins/dsh-qwen-connect/status', 'status 路由须保持最后注册');
-  say(`✔ 全部 ${routePaths.length} 条路由已挂载（status 在最后）`);
+  assert.ok(calls.routes.every((r) => r.auth === 'required'), '所有路由均须声明 auth: required');
+  say(`✔ 全部 ${routePaths.length} 条路由已挂载（status 在最后，均声明 auth: required）`);
 
   assert.ok(calls.effects.length > 0, '必须通过 ctx.effect 注册清理函数');
   say(`✔ ctx.effect 注册了 ${calls.effects.length} 个清理项`);
