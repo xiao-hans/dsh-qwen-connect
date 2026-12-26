@@ -764,6 +764,37 @@ t5Check(
     preferredHtml.includes('aria-checked="false"'),
 );
 
+// 多模态能力徽章只读渲染（不增加任何 switch）。
+const modalityHtml = renderCase(
+  '多模态能力徽章只读渲染',
+  {
+    ...v2Base,
+    models: [
+      {
+        id: 'gemini-3-pro',
+        name: 'Gemini 3 Pro',
+        inputModalities: ['text', 'image', 'audio', 'video', 'pdf'],
+      },
+    ],
+  },
+  [
+    'data-modality-badge="image"',
+    'data-modality-badge="audio"',
+    'data-modality-badge="video"',
+    'data-modality-badge="pdf"',
+    '识图',
+    '音频',
+    '视频',
+    'PDF',
+  ],
+);
+const modalitySwitchCount = (modalityHtml.match(/role="switch"/g) ?? []).length;
+t5Check(
+  '多模态能力徽章不新增交互开关',
+  modalitySwitchCount === 1,
+  `期望 1 个模型启用开关，实际 ${modalitySwitchCount}`,
+);
+
 // 用例 17：每个实际图标在宿主分支都带 data-host-icon；沙箱分支有本地 SVG。
 const ICON_NAMES = ['link', 'shield', 'key', 'globe', 'pulse'];
 const iconGlyphName = (name) => `Icon${name.charAt(0).toUpperCase()}${name.slice(1)}OutlineMedium`;

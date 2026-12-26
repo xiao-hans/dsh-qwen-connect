@@ -104,3 +104,34 @@ test('createSiteCatalog hydrates synchronously from disk cache, revalidates via 
     assert.equal(loadSiteCatalogCache('cn'), null);
   });
 });
+
+test('createSiteCatalog hydration self-heals stale isVl:false cache entries while keeping text-only intact', async () => {
+  await withTempDataDir(async () => {
+    const staleModels = [
+      { id: 'minimax-m4', displayName: 'MiniMax M4', format: 'anthropic/messages', isVl: false },
+      { id: 'glm-5.3', displayName: 'GLM-5.3', format: 'openai/chat-completions', isVl: false },
+    ];
+    assert.equal(saveSiteCatalogCache('cn', { models: staleModels, subtaskRouting: {}, fetchedAt: 2000 }), true);
+
+    const cat = createSiteCatalog({
+      siteId: 'cn',
+      persistence: {
+        load: () => loadSiteCatalogCache('cn'),
+        save: (snap) => saveSiteCatalogCache('cn', snap),
+        clear: () => clearSiteCatalogCache('cn'),
+      },
+    });
+
+    const models = cat.getModels();
+    assert.equal(models.length, 2);
+    const mm4 = models.find((m) => m.id === 'minimax-m4');
+    const glm53 = models.find((m) => m.id === 'glm-5.3');
+    assert.equal(mm4.isVl, true);
+    assert.equal(mm4.supportsImages, true);
+    assert.equal(mm4.supportsVideo, true);
+    assert.deepEqual(mm4.inputModalities, ['text', 'image', 'video']);
+    assert.equal(glm53.isVl, false);
+    assert.equal(glm53.supportsImages, false);
+    assert.deepEqual(glm53.inputModalities, ['text']);
+  });
+});

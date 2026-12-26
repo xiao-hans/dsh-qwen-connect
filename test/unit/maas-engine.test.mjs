@@ -7,6 +7,9 @@ import {
   CHAT_MODES_V2_SCHEMA_VERSION,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_REASONING_TIERS,
+  DSH_INPUT_MODALITIES,
+  INPUT_MODALITIES,
+  OUTPUT_MODALITIES,
   REASONING_EFFORTS,
   createSiteCatalog,
   describeModel,
@@ -14,13 +17,16 @@ import {
   formatBillingRate,
   formatContextWindow,
   formatModelDisplayName,
+  formatModelModalityLabel,
   isApiProtocol,
   normalizeReasoningEffort,
   parseChatModesV2Payload,
   protocolShortLabel,
   resolveModelBadge,
   resolveModelContextWindow,
+  resolveModelModalities,
   resolveModelReasoningOptions,
+  toDshInputModalities,
 } from '../../lib/maas-catalog.js';
 import { convertJsonSchemaToGeminiOpenApiSchema } from '../../lib/maas-gemini-schema.js';
 import {
@@ -1932,4 +1938,146 @@ test('VPC 回归：anthropic-beta 移除 effort-2025-11-24 且保留 output_conf
   const policyWins = resolveModelReasoningOptions(parsed.models.find((m) => m.key === 'mm-policy-wins'));
   assert.deepEqual(policyWins.efforts, ['low', 'medium', 'high']);
   assert.equal(policyWins.defaultEffort, 'medium');
+});
+
+test('multimodal capabilities: corrects upstream is_vl:false drift, preserves text-only, and filters DSH subset', () => {
+  assert.deepEqual(INPUT_MODALITIES, ['text', 'image', 'audio', 'video', 'pdf']);
+  assert.deepEqual(OUTPUT_MODALITIES, ['text', 'image', 'audio', 'video', 'pdf']);
+  assert.deepEqual(DSH_INPUT_MODALITIES, ['text', 'image']);
+
+  const parsed = parseChatModesV2Payload({
+    catalog: [
+      { key: 'minimax-m4', format: 'anthropic/messages', is_vl: false },
+      { key: 'glm-5.4', format: 'openai/chat-completions', is_vl: false },
+      { key: 'glm-5.3-flash', format: 'openai/chat-completions', is_vl: false },
+      { key: 'glm-5.3', format: 'openai/chat-completions', is_vl: false },
+      { key: 'deepseek-v4-pro', format: 'openai/chat-completions', is_vl: false },
+      { key: 'ling-3.1-flash', format: 'openai/chat-completions', is_vl: false },
+      { key: 'pro', format: 'openai/chat-completions', is_vl: false },
+      {
+        key: 'qwen-custom-omni',
+        format: 'openai/chat-completions',
+        is_vl: false,
+      },
+      {
+        key: 'future-audio-model',
+        format: 'openai/chat-completions',
+        is_vl: false,
+      },
+      {
+        key: 'gemini-3-pro',
+        format: 'gemini',
+        input_modalities: ['text', 'image', 'audio', 'video', 'pdf'],
+        output_modalities: ['text', 'audio'],
+      },
+      {
+        key: 'custom-structured',
+        format: 'openai/chat-completions',
+        modalities: { input: { text: true, image: true, audio: true, video: false, pdf: true } },
+      },
+      {
+        key: 'minimax-m4-text-override',
+        format: 'anthropic/messages',
+        input_modalities: ['text'],
+      },
+      {
+        key: 'minimax-m4',
+        format: 'anthropic/messages',
+        input_modalities: ['text'],
+      },
+    ],
+  });
+
+  // Note duplicate minimax-m4 is skipped by parser; test override directly below too.
+  const byKey = new Map(parsed.models.map((m) => [m.key, m]));
+
+  // Known multimodal models misreported as is_vl:false by upstream
+  const mm4 = byKey.get('minimax-m4');
+  assert.equal(mm4.isVl, true);
+  assert.equal(mm4.supportsImages, true);
+  assert.equal(mm4.supportsVideo, true);
+  assert.equal(mm4.supportsAudio, false);
+  assert.equal(mm4.supportsPdf, false);
+  assert.deepEqual(mm4.inputModalities, ['text', 'image', 'video']);
+  assert.deepEqual(mm4.outputModalities, ['text']);
+  assert.deepEqual(mm4.modalities, { input: ['text', 'image', 'video'], output: ['text'] });
+  assert.deepEqual(mm4.capabilities, {
+    text: true,
+    image: true,
+    audio: false,
+    video: true,
+    pdf: false,
+  });
+  assert.equal(mm4.modalitySource, 'known');
+  assert.deepEqual(toDshInputModalities(mm4), ['text', 'image']);
+  assert.equal(formatModelModalityLabel(mm4, 'zh'), '识图/视频');
+  assert.equal(formatModelModalityLabel(mm4, 'en'), 'Vision/Video');
+  // Idempotence on already-parsed entry
+  assert.deepEqual(resolveModelModalities(mm4), {
+    input: ['text', 'image', 'video'],
+    output: ['text'],
+    capabilities: { text: true, image: true, audio: false, video: true, pdf: false },
+    source: 'known',
+  });
+
+  for (const key of ['glm-5.4', 'glm-5.3-flash']) {
+    const entry = byKey.get(key);
+    assert.equal(entry.isVl, true, `${key} should advertise vision`);
+    assert.deepEqual(entry.inputModalities, ['text', 'image', 'video', 'pdf']);
+    assert.deepEqual(toDshInputModalities(entry), ['text', 'image']);
+    assert.equal(describeModel(entry).modalityLabel, '识图/视频/PDF');
+  }
+
+  // Truly text-only models and opaque routing alias MUST remain text-only
+  for (const key of ['glm-5.3', 'deepseek-v4-pro', 'ling-3.1-flash', 'pro']) {
+    const entry = byKey.get(key);
+    assert.equal(entry.isVl, false, `${key} must stay text-only`);
+    assert.equal(entry.supportsImages, false);
+    assert.equal(entry.capabilities.image, false);
+    assert.equal(entry.capabilities.audio, false);
+    assert.equal(entry.capabilities.video, false);
+    assert.equal(entry.capabilities.pdf, false);
+    assert.deepEqual(entry.inputModalities, ['text']);
+    assert.deepEqual(toDshInputModalities(entry), ['text']);
+    assert.equal(formatModelModalityLabel(entry, 'zh'), '仅文本');
+    assert.equal(formatModelModalityLabel(entry, 'en'), 'Text only');
+  }
+
+  // Naming cues & explicit structured modalities
+  const omni = byKey.get('qwen-custom-omni');
+  assert.deepEqual(omni.inputModalities, ['text', 'image', 'audio', 'video']);
+  assert.deepEqual(toDshInputModalities(omni), ['text', 'image']);
+  assert.equal(formatModelModalityLabel(omni, 'zh'), '识图/音频/视频');
+
+  const audioOnly = byKey.get('future-audio-model');
+  assert.deepEqual(audioOnly.inputModalities, ['text', 'audio']);
+  assert.deepEqual(toDshInputModalities(audioOnly), ['text']);
+  assert.equal(formatModelModalityLabel(audioOnly, 'zh'), '音频');
+
+  const gemini = byKey.get('gemini-3-pro');
+  assert.deepEqual(gemini.inputModalities, ['text', 'image', 'audio', 'video', 'pdf']);
+  assert.deepEqual(gemini.outputModalities, ['text', 'audio']);
+  assert.equal(gemini.modalitySource, 'upstream');
+  assert.deepEqual(toDshInputModalities(gemini), ['text', 'image']);
+  assert.equal(formatModelModalityLabel(gemini, 'zh'), '识图/音频/视频/PDF');
+
+  const structuredMap = byKey.get('custom-structured');
+  assert.deepEqual(structuredMap.inputModalities, ['text', 'image', 'audio', 'pdf']);
+  assert.equal(structuredMap.capabilities.video, false);
+  assert.equal(structuredMap.modalitySource, 'upstream');
+
+  // Explicit upstream structured restriction overrides known model rule
+  const restricted = parseChatModesV2Payload({
+    catalog: [{ key: 'minimax-m4', format: 'anthropic/messages', input_modalities: ['text'] }],
+  }).models[0];
+  assert.equal(restricted.isVl, false);
+  assert.equal(restricted.supportsImages, false);
+  assert.deepEqual(restricted.inputModalities, ['text']);
+  assert.equal(restricted.modalitySource, 'upstream');
+  assert.deepEqual(resolveModelModalities(restricted), {
+    input: ['text'],
+    output: ['text'],
+    capabilities: { text: true, image: false, audio: false, video: false, pdf: false },
+    source: 'upstream',
+  });
 });

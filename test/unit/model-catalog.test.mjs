@@ -608,3 +608,21 @@ test('createCatalogRefresher.dispose：通过 AbortController 中止在途请求
   assert.equal(getCatalogMeta().source, 'fallback');
   resetCatalog();
 });
+
+test('normalizeUpstreamModel：修正 minimax-m4 的 is_vl:false 漂移并保留 glm-5.3 纯文本', () => {
+  const mm4 = normalizeUpstreamModel({ key: 'minimax-m4', display_name: 'MiniMax M4', is_vl: false });
+  assert.equal(mm4.supportsImages, true);
+  assert.deepEqual(mm4.inputModalities, ['text', 'image', 'video']);
+  assert.deepEqual(mm4.modalities, { input: ['text', 'image', 'video'], output: ['text'] });
+  assert.deepEqual(mm4.capabilities, {
+    text: true,
+    image: true,
+    audio: false,
+    video: true,
+    pdf: false,
+  });
+
+  const glm53 = normalizeUpstreamModel({ key: 'glm-5.3', display_name: 'GLM-5.3', is_vl: false });
+  assert.equal(glm53.supportsImages, false);
+  assert.deepEqual(glm53.inputModalities, ['text']);
+});

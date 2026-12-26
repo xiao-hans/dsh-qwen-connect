@@ -980,3 +980,118 @@ test('E2E VPC 回归：minimax-m4 reasoning_config.efforts 收紧且流式不发
     runtime.dispose();
   }
 });
+
+test('E2E 多模态声明：minimax-m4 即使上游 is_vl:false 仍传真实图片，且 DSH inputModalities 仅限 text/image', async (t) => {
+  const mod = await loadAdapter(t);
+  if (!mod) return;
+  const { QwenWorkMaasAdapter } = mod;
+
+  const fakeImageBytes = new Uint8Array([137, 80, 78, 71]);
+  const fakeAttachments = {
+    async readImageRequest() {
+      return { mediaType: 'image/png', data: fakeImageBytes, width: 64, height: 64, bytes: fakeImageBytes.byteLength };
+    },
+  };
+
+  const { runtime, requests } = await createRealIntegrationSetup({
+    siteId: 'cn',
+    catalogModels: [
+      {
+        key: 'minimax-m4',
+        format: 'anthropic/messages',
+        display_name: 'MiniMax M4',
+        is_vl: false,
+        is_reasoning: true,
+        context_config: { default_context_window: 400_000, available_context_windows: [400_000] },
+        max_output_tokens: 8192,
+      },
+      {
+        key: 'glm-5.3',
+        format: 'openai/chat-completions',
+        display_name: 'GLM-5.3',
+        is_vl: false,
+        context_config: { default_context_window: 200_000, available_context_windows: [200_000] },
+      },
+      {
+        key: 'gemini-3-pro',
+        format: 'gemini',
+        display_name: 'Gemini 3 Pro',
+        input_modalities: ['text', 'image', 'audio', 'video', 'pdf'],
+        context_config: { default_context_window: 1_000_000, available_context_windows: [1_000_000] },
+      },
+    ],
+    onMaasStream: () =>
+      makeSseStreamResponse([
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"saw image"}}\n\n',
+        'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ]),
+  });
+
+  try {
+    const adapter = new QwenWorkMaasAdapter({
+      runtimes: new Map([['cn', runtime]]),
+      getAttachments: () => fakeAttachments,
+    });
+
+    const listed = await adapter.listModels('qwenwork');
+    const byId = new Map(listed.map((m) => [m.id, m]));
+
+    const mm4List = byId.get('minimax-m4');
+    assert.deepEqual(mm4List.inputModalities, ['text', 'image']);
+    assert.match(mm4List.description, /识图\/视频/);
+
+    const mm4Resolved = await adapter.resolveModel('qwenwork', 'minimax-m4');
+    assert.deepEqual(mm4Resolved.inputModalities, ['text', 'image']);
+    assert.match(mm4Resolved.description, /识图\/视频/);
+
+    const glm53List = byId.get('glm-5.3');
+    assert.deepEqual(glm53List.inputModalities, ['text']);
+    assert.match(glm53List.description, /仅文本/);
+
+    const geminiList = byId.get('gemini-3-pro');
+    assert.deepEqual(geminiList.inputModalities, ['text', 'image']);
+    assert.match(geminiList.description, /识图\/音频\/视频\/PDF/);
+
+    const pricing = adapter.imageRequestPricing('qwenwork', 'minimax-m4');
+    assert.ok(pricing);
+    const [priced] = pricing.priceImages([
+      {
+        type: 'image',
+        attachment: { attachmentId: 'att-mm4', width: 64, height: 64, bytes: 4, mediaType: 'image/png', name: 'x.png' },
+      },
+    ]);
+    assert.ok(priced.visualTokens > 0, 'minimax-m4 imageRequestPricing 应按视觉模型计价（visualTokens > 0）');
+
+    const chunks = [];
+    for await (const c of adapter.stream({
+      provider: 'qwenwork',
+      model: 'minimax-m4',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Describe this image' },
+            { type: 'image', attachment: { attachmentId: 'att-mm4', width: 64, height: 64, bytes: 4, mediaType: 'image/png', name: 'x.png' } },
+          ],
+        },
+      ],
+    })) {
+      chunks.push(c);
+    }
+
+    const maasReq = requests.find((r) => r.pathname === '/v1/messages');
+    assert.ok(maasReq, '应发送 /v1/messages 请求');
+    const userContent = maasReq.body.messages.find((m) => m.role === 'user')?.content ?? [];
+    assert.ok(
+      userContent.some((block) => block.type === 'image' && block.source?.type === 'base64'),
+      'minimax-m4 上游 is_vl:false 时仍应发送真实 base64 图片块',
+    );
+    assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'saw image');
+  } finally {
+    runtime.dispose();
+  }
+});
